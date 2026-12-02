@@ -111,6 +111,7 @@ class WebSocket
 		var wasConnecting:Bool = state == CONNECTING;
 		state = CLOSING;
 		#if js
+		if (code != 1000 && (code < 3000 || code > 4999)) code = 1000;
 		if (native != null) native.close(code, reason);
 		#elseif target.threaded
 		if (wasConnecting || socket == null)

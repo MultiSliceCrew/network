@@ -33,7 +33,7 @@ function connect(port) {
 }
 
 test('rooms, relay, state, chat, host and leaderboards', async () => {
-	const server = createServer({ port: 0, log: false });
+	const server = createServer({ port: 0, log: false, graceMs: 0 });
 	const { port } = await server.listen(0, '127.0.0.1');
 
 	const a = await connect(port);

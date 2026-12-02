@@ -6,7 +6,7 @@ import network.Types;
 
 class Client
 {
-	public static inline var VERSION:String = "1.0.0";
+	public static inline var VERSION:String = "1.1.0";
 
 	public var socket(default, null):WebSocket;
 	public var url(default, null):String;
@@ -15,23 +15,41 @@ class Client
 	public var data(default, null):Dynamic = {};
 	public var room(default, null):Null<Room>;
 	public var motd(default, null):String = "";
+	public var serverName(default, null):String = "";
 	public var serverVersion(default, null):String = "";
+	public var limits(default, null):Dynamic = {};
+	public var session:String = "";
+	public var resumed(default, null):Bool = false;
+	public var queued(default, null):Bool = false;
+
+	public var game:Null<String>;
+	public var protocol:Null<Dynamic>;
+	public var hello:Dynamic = {};
 
 	public var connected(get, never):Bool;
+	public var connecting(get, never):Bool;
+	public var reconnecting(get, never):Bool;
+	public var reconnectIn(get, never):Float;
 	public var inRoom(get, never):Bool;
 	public var isHost(get, never):Bool;
+	public var isSpectator(get, never):Bool;
 
 	public var latency(default, null):Float = 0;
+	public var jitter(default, null):Float = 0;
 	public var serverTimeOffset(default, null):Float = 0;
 	public var pingInterval:Float = 2;
 	public var requestTimeout:Float = 10;
+	public var timeout:Float = 20;
+	public var clockSamples:Int = 8;
 
 	public var autoReconnect:Bool = false;
-	public var reconnectDelay:Float = 2;
+	public var reconnectDelay:Float = 1;
 	public var maxReconnectDelay:Float = 30;
+	public var maxReconnectAttempts:Int = 0;
 
 	public var onConnect:Void->Void;
 	public var onDisconnect:Int->String->Void;
+	public var onReconnecting:Float->Int->Void;
 	public var onError:NetworkError->Void;
 	public var onRoomList:Array<RoomSummary>->Void;
 	public var onJoin:Room->Void;
@@ -39,42 +57,72 @@ class Client
 	public var onRoomChanged:Room->Void;
 	public var onPeerJoin:PlayerInfo->Void;
 	public var onPeerLeave:PlayerInfo->String->Void;
+	public var onPeerAway:PlayerInfo->Void;
+	public var onPeerBack:PlayerInfo->Void;
 	public var onHostChanged:Int->Void;
 	public var onState:String->Dynamic->Void;
 	public var onPlayerData:PlayerInfo->Void;
+	public var onPings:Void->Void;
 	public var onChat:PlayerInfo->String->Void;
+	public var onChatMessage:ChatMessage->Void;
+	public var onSystemMessage:String->Dynamic->Void;
 	public var onStart:Dynamic->Float->Void;
 	public var onStop:Dynamic->Void;
 	public var onKicked:String->Void;
+	public var onQueued:Int->Int->Void;
+	public var onMatched:Room->Void;
 	public var onMessage:String->Int->Dynamic->Void;
 	public var onBinary:Int->Bytes->Void;
 	public var onRaw:Dynamic->Void;
 
 	var handlers:Map<String, Array<Int->Dynamic->Void>> = new Map();
+	var types:Map<String, Array<Dynamic->Void>> = new Map();
 	var requests:Map<Int, PendingRequest> = new Map();
 	var nextRequest:Int = 1;
 	var lastPing:Float = 0;
+	var lastHeard:Float = 0;
 	var wantConnected:Bool = false;
 	var reconnectAt:Float = -1;
 	var currentDelay:Float = 0;
+	var attempts:Int = 0;
+	var samples:Array<ClockSample> = [];
 
 	public function new() {}
 
-	public function connect(url:String, name:String, ?data:Dynamic):Void
+	public function connect(url:String, name:String, ?data:Dynamic, ?session:String):Void
 	{
 		this.url = url;
 		this.name = name;
 		this.data = data != null ? data : {};
+		if (session != null) this.session = session;
 		wantConnected = true;
 		currentDelay = reconnectDelay;
+		attempts = 0;
+		reconnectAt = -1;
 		open();
 	}
 
-	public function disconnect():Void
+	public function disconnect(reason:String = "Bye"):Void
 	{
 		wantConnected = false;
 		reconnectAt = -1;
-		if (socket != null) socket.close(1000, "Bye");
+		queued = false;
+		if (socket != null && socket.state == OPEN) raw({t: "bye"});
+		session = "";
+		if (socket != null) socket.close(1000, reason);
+	}
+
+	public function reconnectNow():Void
+	{
+		if (!wantConnected || connected || connecting) return;
+		reconnectAt = -1;
+		open();
+	}
+
+	public function cancelReconnect():Void
+	{
+		wantConnected = false;
+		reconnectAt = -1;
 	}
 
 	public function update():Void
@@ -83,10 +131,19 @@ class Client
 
 		var now:Float = haxe.Timer.stamp();
 
-		if (connected && pingInterval > 0 && now - lastPing >= pingInterval)
+		if (connected)
 		{
-			lastPing = now;
-			raw({t: "ping", time: now * 1000});
+			if (pingInterval > 0 && now - lastPing >= pingInterval)
+			{
+				lastPing = now;
+				raw({t: "ping", time: now * 1000, rtt: Math.round(latency)});
+			}
+			if (timeout > 0 && now - lastHeard > timeout)
+			{
+				lastHeard = now;
+				dispatchError({code: "timeout", message: "The server stopped answering"});
+				socket.close(4008, "Timed out");
+			}
 		}
 
 		if (requests.iterator().hasNext())
@@ -114,6 +171,11 @@ class Client
 		return haxe.Timer.stamp() * 1000 + serverTimeOffset;
 	}
 
+	public function toLocalTime(serverMs:Float):Float
+	{
+		return serverMs - serverTimeOffset;
+	}
+
 	public function on(event:String, handler:Int->Dynamic->Void):Void
 	{
 		var list:Array<Int->Dynamic->Void> = handlers.get(event);
@@ -130,6 +192,29 @@ class Client
 		}
 		var list:Array<Int->Dynamic->Void> = handlers.get(event);
 		if (list != null) list.remove(handler);
+	}
+
+	public function onType(type:String, handler:Dynamic->Void):Void
+	{
+		var list:Array<Dynamic->Void> = types.get(type);
+		if (list == null) types.set(type, list = []);
+		list.push(handler);
+	}
+
+	public function offType(type:String, ?handler:Dynamic->Void):Void
+	{
+		if (handler == null)
+		{
+			types.remove(type);
+			return;
+		}
+		var list:Array<Dynamic->Void> = types.get(type);
+		if (list != null) list.remove(handler);
+	}
+
+	public function info(callback:ServerInfo->NetworkError->Void):Void
+	{
+		request({t: "info"}, function(message, error) callback(message, error));
 	}
 
 	public function listRooms(?callback:Array<RoomSummary>->Void):Void
@@ -150,19 +235,40 @@ class Client
 			message.maxPlayers = options.maxPlayers;
 			message.password = options.password;
 			message.meta = options.meta;
+			message.lockOnStart = options.lockOnStart == true;
 			Reflect.setField(message, "private", options.isPrivate == true);
 		}
 		request(message, joinCallback(callback));
 	}
 
-	public function joinRoom(id:String, ?password:String, ?callback:Room->NetworkError->Void):Void
+	public function joinRoom(id:String, ?password:String, ?callback:Room->NetworkError->Void, spectate:Bool = false):Void
 	{
-		request({t: "join", id: id, password: password}, joinCallback(callback));
+		request({t: "join", id: id, password: password, spectate: spectate}, joinCallback(callback));
+	}
+
+	public inline function spectateRoom(id:String, ?password:String, ?callback:Room->NetworkError->Void):Void
+	{
+		joinRoom(id, password, callback, true);
 	}
 
 	public function quickJoin(?meta:Dynamic, maxPlayers:Int = 2, ?callback:Room->NetworkError->Void):Void
 	{
 		request({t: "quick", meta: meta != null ? meta : {}, maxPlayers: maxPlayers}, joinCallback(callback));
+	}
+
+	public function findMatch(?meta:Dynamic, size:Int = 2, ?callback:Int->NetworkError->Void):Void
+	{
+		request({t: "queue", meta: meta != null ? meta : {}, size: size}, function(message, error)
+		{
+			if (callback != null) callback(message != null ? message.position : -1, error);
+		});
+	}
+
+	public function cancelMatch():Void
+	{
+		if (!queued) return;
+		queued = false;
+		raw({t: "unqueue"});
 	}
 
 	public function leaveRoom():Void
@@ -171,6 +277,11 @@ class Client
 		raw({t: "leave"});
 		room = null;
 		if (onLeave != null) onLeave();
+	}
+
+	public function setSpectator(value:Bool):Bool
+	{
+		return raw({t: "spectate", value: value});
 	}
 
 	public function send(event:String, ?payload:Dynamic, ?to:Array<Int>, echo:Bool = false):Bool
@@ -196,10 +307,13 @@ class Client
 		return raw({t: "chat", text: text});
 	}
 
-	public function rename(newName:String):Bool
+	public function rename(newName:String, ?callback:String->NetworkError->Void):Bool
 	{
-		name = newName;
-		return raw({t: "rename", name: newName});
+		return request({t: "rename", name: newName}, function(message, error)
+		{
+			if (message != null) name = message.name;
+			if (callback != null) callback(message != null ? message.name : null, error);
+		});
 	}
 
 	public function setPlayerData(values:Dynamic):Bool
@@ -218,7 +332,7 @@ class Client
 		return raw({t: "state", key: key, value: value});
 	}
 
-	public function setRoom(?name:String, ?meta:Dynamic, ?maxPlayers:Int, ?isPrivate:Bool, ?password:String):Bool
+	public function setRoom(?name:String, ?meta:Dynamic, ?maxPlayers:Int, ?isPrivate:Bool, ?password:String, ?lockOnStart:Bool):Bool
 	{
 		var message:Dynamic = {t: "meta"};
 		if (name != null) message.name = name;
@@ -226,6 +340,7 @@ class Client
 		if (maxPlayers != null) message.maxPlayers = maxPlayers;
 		if (isPrivate != null) Reflect.setField(message, "private", isPrivate);
 		if (password != null) message.password = password.length > 0 ? password : null;
+		if (lockOnStart != null) message.lockOnStart = lockOnStart;
 		return raw(message);
 	}
 
@@ -297,10 +412,23 @@ class Client
 		if (socket != null)
 		{
 			socket.onClose = null;
+			socket.onOpen = null;
+			socket.onMessage = null;
+			socket.onBinary = null;
+			socket.onError = null;
 			socket.close();
 		}
 		socket = new WebSocket(url);
-		socket.onOpen = function() raw({t: "hello", name: name, data: data, version: VERSION});
+		socket.onOpen = function()
+		{
+			var message:Dynamic = {t: "hello", name: name, data: data, version: VERSION};
+			if (session.length > 0) message.session = session;
+			if (game != null) message.game = game;
+			if (protocol != null) message.protocol = protocol;
+			for (field in Reflect.fields(hello))
+				Reflect.setField(message, field, Reflect.field(hello, field));
+			raw(message);
+		};
 		socket.onMessage = handleText;
 		socket.onBinary = handleBinary;
 		socket.onError = function(message:String) dispatchError({code: "socket", message: message});
@@ -312,27 +440,65 @@ class Client
 	{
 		var wasConnected:Bool = id >= 0;
 		id = -1;
-		room = null;
+		queued = false;
+		samples = [];
 		for (pending in requests)
 			if (pending.callback != null) pending.callback(null, {code: "disconnected", message: "Connection closed"});
 		requests.clear();
+		var fatal:Bool = code == 4000 || code == 4001 || code == 4003;
+		if (fatal || !autoReconnect || !wantConnected) room = null;
 		if (wasConnected && onDisconnect != null) onDisconnect(code, reason);
-		if (wantConnected && autoReconnect)
+		if (wantConnected && autoReconnect && !fatal && (maxReconnectAttempts <= 0 || attempts < maxReconnectAttempts))
 		{
+			attempts++;
 			reconnectAt = haxe.Timer.stamp() + currentDelay;
+			if (onReconnecting != null) onReconnecting(currentDelay, attempts);
 			currentDelay = Math.min(maxReconnectDelay, currentDelay * 2);
+		}
+		else
+		{
+			wantConnected = false;
+			room = null;
 		}
 	}
 
 	function handleBinary(bytes:Bytes):Void
 	{
+		lastHeard = haxe.Timer.stamp();
 		if (bytes.length < 4) return;
 		var from:Int = (bytes.get(0) << 24) | (bytes.get(1) << 16) | (bytes.get(2) << 8) | bytes.get(3);
 		if (onBinary != null) onBinary(from, bytes.sub(4, bytes.length - 4));
 	}
 
+	function addClockSample(rtt:Float, offset:Float):Void
+	{
+		samples.push({rtt: rtt, offset: offset});
+		if (samples.length > clockSamples) samples.shift();
+		var best:ClockSample = samples[0];
+		for (sample in samples)
+			if (sample.rtt < best.rtt) best = sample;
+		serverTimeOffset = best.offset;
+		var previous:Float = latency;
+		latency = latency <= 0 ? rtt : latency * 0.8 + rtt * 0.2;
+		jitter = jitter * 0.8 + Math.abs(rtt - previous) * 0.2;
+	}
+
+	function player(playerId:Int):Null<PlayerInfo>
+	{
+		return room != null ? room.players.get(playerId) : null;
+	}
+
+	function enterRoom(message:Dynamic):Room
+	{
+		if (room != null && room.id == message.room.id) room.apply(message.room);
+		else room = new Room(message.room);
+		queued = false;
+		return room;
+	}
+
 	function handleText(text:String):Void
 	{
+		lastHeard = haxe.Timer.stamp();
 		var message:Dynamic;
 		try
 		{
@@ -354,22 +520,41 @@ class Client
 				id = message.id;
 				name = message.name;
 				motd = message.motd != null ? message.motd : "";
+				serverName = message.server != null ? message.server : "";
 				serverVersion = message.version;
-				serverTimeOffset = message.time - haxe.Timer.stamp() * 1000;
+				limits = message.limits != null ? message.limits : {};
+				if (message.session != null) session = message.session;
+				resumed = message.resumed == true;
+				if (!resumed) room = null;
+				var now:Float = haxe.Timer.stamp() * 1000;
+				samples = [];
+				serverTimeOffset = message.time - now;
 				currentDelay = reconnectDelay;
-				lastPing = haxe.Timer.stamp();
+				attempts = 0;
+				lastPing = 0;
+				lastHeard = haxe.Timer.stamp();
 				if (onConnect != null) onConnect();
 			case "pong":
 				var now:Float = haxe.Timer.stamp() * 1000;
-				var sample:Float = now - (message.time : Float);
-				latency = latency <= 0 ? sample : latency * 0.8 + sample * 0.2;
-				serverTimeOffset = (message.server : Float) + sample / 2 - now;
+				var rtt:Float = Math.max(0, now - (message.time : Float));
+				addClockSample(rtt, (message.server : Float) + rtt / 2 - now);
 			case "rooms":
 				if (onRoomList != null) onRoomList(message.rooms);
 			case "joined":
-				room = new Room(message.room);
-				if (onJoin != null) onJoin(room);
+				if (onJoin != null) onJoin(enterRoom(message));
+				else enterRoom(message);
+			case "matched":
+				var matchedRoom:Room = enterRoom(message);
+				if (onMatched != null) onMatched(matchedRoom);
+				if (onJoin != null) onJoin(matchedRoom);
+			case "queued":
+				queued = true;
+				if (onQueued != null) onQueued(message.position, message.size);
+			case "unqueued":
+				queued = false;
 			case "left":
+			case "renamed":
+				name = message.name;
 			case "room":
 				if (room != null)
 				{
@@ -379,16 +564,41 @@ class Client
 			case "peer_join":
 				if (room != null)
 				{
-					var player:PlayerInfo = {id: message.player.id, name: message.player.name, data: message.player.data != null ? message.player.data : {}};
-					room.players.set(player.id, player);
-					if (onPeerJoin != null) onPeerJoin(player);
+					var joined:PlayerInfo = Room.toPlayer(message.player);
+					room.players.set(joined.id, joined);
+					if (onPeerJoin != null) onPeerJoin(joined);
 				}
 			case "peer_leave":
 				if (room != null)
 				{
-					var player:PlayerInfo = room.players.get(message.id);
+					var gone:PlayerInfo = room.players.get(message.id);
 					room.players.remove(message.id);
-					if (player != null && onPeerLeave != null) onPeerLeave(player, message.reason);
+					if (gone != null && onPeerLeave != null) onPeerLeave(gone, message.reason);
+				}
+			case "peer_away":
+				var away:PlayerInfo = player(message.id);
+				if (away != null)
+				{
+					away.away = true;
+					if (onPeerAway != null) onPeerAway(away);
+				}
+			case "peer_back":
+				var back:PlayerInfo = player(message.id);
+				if (back != null)
+				{
+					back.away = false;
+					if (onPeerBack != null) onPeerBack(back);
+				}
+			case "pings":
+				if (room != null)
+				{
+					var pings:Dynamic = message.pings;
+					for (field in Reflect.fields(pings))
+					{
+						var target:PlayerInfo = room.players.get(Std.parseInt(field));
+						if (target != null) target.ping = Std.int(Reflect.field(pings, field));
+					}
+					if (onPings != null) onPings();
 				}
 			case "host":
 				if (room != null)
@@ -404,24 +614,37 @@ class Client
 					if (onState != null) onState(message.key, message.value);
 				}
 			case "player":
-				if (room != null)
+				var changed:PlayerInfo = player(message.id);
+				if (changed != null)
 				{
-					var player:PlayerInfo = room.players.get(message.id);
-					if (player != null)
-					{
-						player.name = message.name;
-						player.data = message.data != null ? message.data : {};
-						if (onPlayerData != null) onPlayerData(player);
-					}
+					changed.name = message.name;
+					changed.data = message.data != null ? message.data : {};
+					if (message.spectator != null) changed.spectator = message.spectator == true;
+					if (onPlayerData != null) onPlayerData(changed);
 				}
 			case "chat":
-				var player:PlayerInfo = room != null ? room.players.get(message.from) : null;
-				if (player == null) player = {id: message.from, name: message.name, data: {}};
-				if (onChat != null) onChat(player, message.text);
+				var entry:ChatMessage = Room.toChat(message);
+				if (room != null)
+				{
+					room.history.push(entry);
+					var limit:Int = limits.chat != null ? limits.chat : 30;
+					while (room.history.length > limit)
+						room.history.shift();
+				}
+				if (onChatMessage != null) onChatMessage(entry);
+				if (entry.system)
+				{
+					if (onSystemMessage != null) onSystemMessage(entry.text, entry.data);
+				}
+				else if (onChat != null)
+				{
+					var speaker:PlayerInfo = player(entry.from);
+					if (speaker == null) speaker = {id: entry.from, name: entry.name, data: {}, ping: 0, away: false, spectator: false};
+					onChat(speaker, entry.text);
+				}
 			case "start":
 				if (room != null) room.started = true;
-				var at:Float = message.at;
-				if (onStart != null) onStart(message.data, at - serverTimeOffset);
+				if (onStart != null) onStart(message.data, toLocalTime(message.at));
 			case "stop":
 				if (room != null) room.started = false;
 				if (onStop != null) onStop(message.data);
@@ -450,6 +673,11 @@ class Client
 			default:
 		}
 
+		var listeners:Array<Dynamic->Void> = types.get(type);
+		if (listeners != null)
+			for (listener in listeners.copy())
+				listener(message);
+
 		if (requestId != null && requests.exists(requestId))
 		{
 			var pending:PendingRequest = requests.get(requestId);
@@ -468,6 +696,21 @@ class Client
 		return socket != null && socket.state == OPEN && id >= 0;
 	}
 
+	inline function get_connecting():Bool
+	{
+		return socket != null && (socket.state == CONNECTING || (socket.state == OPEN && id < 0));
+	}
+
+	inline function get_reconnecting():Bool
+	{
+		return reconnectAt >= 0;
+	}
+
+	function get_reconnectIn():Float
+	{
+		return reconnectAt >= 0 ? Math.max(0, reconnectAt - haxe.Timer.stamp()) : 0;
+	}
+
 	inline function get_inRoom():Bool
 	{
 		return room != null;
@@ -477,10 +720,22 @@ class Client
 	{
 		return room != null && room.host == id;
 	}
+
+	function get_isSpectator():Bool
+	{
+		var self:Null<PlayerInfo> = player(id);
+		return self != null && self.spectator;
+	}
 }
 
 private typedef PendingRequest =
 {
 	var callback:Dynamic->NetworkError->Void;
 	var sent:Float;
+}
+
+private typedef ClockSample =
+{
+	var rtt:Float;
+	var offset:Float;
 }

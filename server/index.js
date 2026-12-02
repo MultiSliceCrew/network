@@ -28,6 +28,13 @@ const options = {
 	maxRooms: Number(args['max-rooms'] || env.NETWORK_MAX_ROOMS || 500),
 	maxPlayersPerRoom: Number(args['max-players'] || env.NETWORK_MAX_PLAYERS || 16),
 	allowedOrigins: (args.origins || env.NETWORK_ORIGINS || '').split(',').map((origin) => origin.trim()).filter((origin) => origin.length > 0),
+	name: args.name || env.NETWORK_NAME || 'Network Server',
+	graceMs: Number(args.grace || env.NETWORK_GRACE_MS || 30000),
+	uniqueNames: (args['unique-names'] || env.NETWORK_UNIQUE_NAMES) === 'true',
+	maxSpectators: Number(args['max-spectators'] || env.NETWORK_MAX_SPECTATORS || 8),
+	discoveryPort: Number(args.discovery || env.NETWORK_DISCOVERY_PORT || 0),
+	discoveryRequest: args['discovery-request'] || env.NETWORK_DISCOVERY_REQUEST || 'NETWORK_DISCOVER',
+	discoveryTag: args['discovery-tag'] || env.NETWORK_DISCOVERY_TAG || 'network',
 	log: args.quiet !== 'true'
 };
 

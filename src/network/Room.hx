@@ -10,12 +10,15 @@ class Room
 	public var host(default, null):Int;
 	public var maxPlayers(default, null):Int;
 	public var locked(default, null):Bool;
+	public var isPrivate(default, null):Bool;
 	public var started(default, null):Bool;
 	public var meta(default, null):Dynamic;
 	public var state(default, null):Dynamic;
 	public var players(default, null):Map<Int, PlayerInfo> = new Map();
+	public var history(default, null):Array<ChatMessage> = [];
 
 	public var playerCount(get, never):Int;
+	public var spectatorCount(get, never):Int;
 
 	public function new(data:Dynamic)
 	{
@@ -29,6 +32,7 @@ class Room
 		host = data.host;
 		maxPlayers = data.maxPlayers;
 		locked = data.locked == true;
+		isPrivate = Reflect.field(data, "private") == true;
 		started = data.started == true;
 		meta = data.meta != null ? data.meta : {};
 		state = data.state != null ? data.state : {};
@@ -36,7 +40,33 @@ class Room
 		var list:Array<Dynamic> = data.players;
 		if (list != null)
 			for (player in list)
-				players.set(player.id, {id: player.id, name: player.name, data: player.data != null ? player.data : {}});
+				players.set(player.id, Room.toPlayer(player));
+		var chat:Array<Dynamic> = data.history;
+		history = chat != null ? [for (entry in chat) Room.toChat(entry)] : [];
+	}
+
+	public static function toPlayer(data:Dynamic):PlayerInfo
+	{
+		return {
+			id: data.id,
+			name: data.name,
+			data: data.data != null ? data.data : {},
+			ping: data.ping != null ? Std.int(data.ping) : 0,
+			away: data.away == true,
+			spectator: data.spectator == true
+		};
+	}
+
+	public static function toChat(data:Dynamic):ChatMessage
+	{
+		return {
+			from: data.from != null ? Std.int(data.from) : 0,
+			name: data.name != null ? data.name : "",
+			text: data.text != null ? data.text : "",
+			system: data.system == true,
+			time: data.time != null ? data.time : 0,
+			data: data.data
+		};
 	}
 
 	public function getPlayer(id:Int):Null<PlayerInfo>
@@ -49,18 +79,43 @@ class Room
 		return Reflect.hasField(state, key) ? Reflect.field(state, key) : fallback;
 	}
 
-	public function playerList():Array<PlayerInfo>
+	public function playerList(includeSpectators:Bool = true):Array<PlayerInfo>
 	{
-		var list:Array<PlayerInfo> = [for (player in players) player];
+		var list:Array<PlayerInfo> = [for (player in players) if (includeSpectators || !player.spectator) player];
 		list.sort(function(a, b) return a.id - b.id);
 		return list;
+	}
+
+	public function spectators():Array<PlayerInfo>
+	{
+		var list:Array<PlayerInfo> = [for (player in players) if (player.spectator) player];
+		list.sort(function(a, b) return a.id - b.id);
+		return list;
+	}
+
+	public function everyone(field:String, value:Dynamic = true, includeHost:Bool = true):Bool
+	{
+		for (player in players)
+		{
+			if (player.spectator || (!includeHost && player.id == host)) continue;
+			if (Reflect.field(player.data, field) != value) return false;
+		}
+		return true;
 	}
 
 	function get_playerCount():Int
 	{
 		var count:Int = 0;
-		for (_ in players)
-			count++;
+		for (player in players)
+			if (!player.spectator) count++;
+		return count;
+	}
+
+	function get_spectatorCount():Int
+	{
+		var count:Int = 0;
+		for (player in players)
+			if (player.spectator) count++;
 		return count;
 	}
 }

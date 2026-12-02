@@ -2,10 +2,11 @@
 
 const http = require('node:http');
 const crypto = require('node:crypto');
+const dgram = require('node:dgram');
 const { handleUpgrade } = require('./websocket');
 const { Leaderboards } = require('./leaderboards');
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const DEFAULTS = {
@@ -24,6 +25,17 @@ const DEFAULTS = {
 	motd: '',
 	dataFile: null,
 	allowedOrigins: null,
+	name: 'Network Server',
+	game: null,
+	protocol: null,
+	uniqueNames: false,
+	graceMs: 30000,
+	pingBroadcastInterval: 3000,
+	maxSpectators: 8,
+	chatHistory: 30,
+	discoveryPort: 0,
+	discoveryRequest: 'NETWORK_DISCOVER',
+	discoveryTag: 'network',
 	log: true
 };
 
@@ -56,14 +68,21 @@ class Client {
 		this.name = 'Player' + this.id;
 		this.room = null;
 		this.data = {};
+		this.ext = {};
 		this.helloed = false;
+		this.session = null;
+		this.away = false;
+		this.awayTimer = null;
+		this.spectator = false;
+		this.ping = 0;
+		this.queue = null;
 		this.tokens = server.options.rateBurst;
 		this.lastRefill = Date.now();
 		this.connectedAt = Date.now();
 	}
 
 	send(message) {
-		this.socket.send(JSON.stringify(message));
+		if (this.socket) this.socket.send(JSON.stringify(message));
 	}
 
 	error(code, message, request) {
@@ -83,7 +102,7 @@ class Client {
 	}
 
 	info() {
-		return { id: this.id, name: this.name, data: this.data };
+		return { id: this.id, name: this.name, data: this.data, ping: this.ping, away: this.away, spectator: this.spectator };
 	}
 }
 
@@ -96,18 +115,37 @@ class Room {
 		this.password = hashPassword(options.password);
 		this.private = options.private === true;
 		this.meta = isPlainObject(options.meta) ? options.meta : {};
+		this.lockOnStart = options.lockOnStart === true;
 		this.state = {};
+		this.ext = {};
+		this.history = [];
 		this.players = new Map();
 		this.host = owner.id;
 		this.started = false;
 		this.createdAt = Date.now();
 	}
 
+	get playerCount() {
+		let count = 0;
+		for (const client of this.players.values()) if (!client.spectator) count++;
+		return count;
+	}
+
+	get spectatorCount() {
+		return this.players.size - this.playerCount;
+	}
+
+	get hostClient() {
+		return this.players.get(this.host) || null;
+	}
+
 	summary() {
 		return {
 			id: this.id,
 			name: this.name,
-			players: this.players.size,
+			players: this.playerCount,
+			spectators: this.spectatorCount,
+			host: this.hostClient ? this.hostClient.name : '',
 			maxPlayers: this.maxPlayers,
 			locked: this.password !== null,
 			started: this.started,
@@ -118,15 +156,40 @@ class Room {
 	full() {
 		return Object.assign(this.summary(), {
 			host: this.host,
+			private: this.private,
 			state: this.state,
+			history: this.history,
 			players: Array.from(this.players.values(), (client) => client.info())
 		});
+	}
+
+	sendTo(id, message) {
+		const client = this.players.get(Number(id));
+		if (client) client.send(message);
+	}
+
+	system(text, data) {
+		const message = { t: 'chat', from: 0, name: this.server.options.name, text: String(text), system: true, time: Date.now() };
+		if (data !== undefined) message.data = data;
+		this.remember(message);
+		this.broadcast(message);
+	}
+
+	remember(message) {
+		const limit = this.server.options.chatHistory;
+		if (limit <= 0) return;
+		this.history.push(message);
+		if (this.history.length > limit) this.history.splice(0, this.history.length - limit);
+	}
+
+	sync() {
+		this.broadcast({ t: 'room', room: this.full() });
 	}
 
 	broadcast(message, except) {
 		const text = JSON.stringify(message);
 		for (const client of this.players.values()) {
-			if (client !== except) client.socket.send(text);
+			if (client !== except && client.socket) client.socket.send(text);
 		}
 	}
 }
@@ -138,6 +201,11 @@ class NetworkServer {
 		this.rooms = new Map();
 		this.idCounter = 0;
 		this.handlers = new Map();
+		this.plugins = [];
+		this.sessions = new Map();
+		this.queues = new Map();
+		this.discovery = null;
+		this.pingTimer = null;
 		this.leaderboards = new Leaderboards(this.options.dataFile);
 		this.http = http.createServer((request, response) => this.onRequest(request, response));
 		this.http.on('upgrade', (request, socket, head) => this.onUpgrade(request, socket, head));
@@ -165,21 +233,88 @@ class NetworkServer {
 		return this;
 	}
 
+	use(plugin) {
+		this.plugins.push(plugin);
+		if (typeof plugin.attach === 'function') plugin.attach(this);
+		return this;
+	}
+
+	hook(name, ...args) {
+		for (const plugin of this.plugins) {
+			if (typeof plugin[name] !== 'function') continue;
+			const result = plugin[name].apply(plugin, args);
+			if (result !== undefined) return result;
+		}
+		return undefined;
+	}
+
+	createRoom(owner, options = {}) {
+		const room = new Room(this, owner, options);
+		this.rooms.set(room.id, room);
+		this.hook('roomCreate', room, owner, options);
+		return room;
+	}
+
+	findClient(id) {
+		return this.clients.get(Number(id)) || null;
+	}
+
 	listen(port = this.options.port, host = this.options.host) {
 		return new Promise((resolve) => {
 			this.http.listen(port, host, () => {
 				this.heartbeat = setInterval(() => this.checkHeartbeats(), this.options.heartbeatInterval);
 				this.heartbeat.unref();
+				if (this.options.pingBroadcastInterval > 0) {
+					this.pingTimer = setInterval(() => this.broadcastPings(), this.options.pingBroadcastInterval);
+					this.pingTimer.unref();
+				}
 				const address = this.http.address();
+				if (this.options.discoveryPort > 0) this.startDiscovery(address.port);
 				this.log(`listening on ${address.address}:${address.port}`);
 				resolve(address);
 			});
 		});
 	}
 
+	startDiscovery(port) {
+		const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+		socket.on('error', (error) => {
+			this.log('discovery disabled:', error.message);
+			try {
+				socket.close();
+			} catch (e) {}
+			this.discovery = null;
+		});
+		socket.on('message', (message, remote) => {
+			if (message.toString('utf8').trim() !== this.options.discoveryRequest) return;
+			const reply = Object.assign({ type: this.options.discoveryTag, port, path: this.options.path }, this.stats());
+			socket.send(Buffer.from(JSON.stringify(reply)), remote.port, remote.address);
+		});
+		socket.bind(this.options.discoveryPort, this.options.host);
+		socket.unref();
+		this.discovery = socket;
+	}
+
+	broadcastPings() {
+		for (const room of this.rooms.values()) {
+			if (room.players.size < 2) continue;
+			const pings = {};
+			for (const client of room.players.values()) pings[client.id] = client.ping;
+			room.broadcast({ t: 'pings', pings });
+		}
+	}
+
 	close() {
 		clearInterval(this.heartbeat);
-		for (const client of this.clients.values()) client.socket.close(1001, 'Server shutting down');
+		clearInterval(this.pingTimer);
+		if (this.discovery) {
+			try {
+				this.discovery.close();
+			} catch (e) {}
+			this.discovery = null;
+		}
+		for (const client of this.sessions.values()) clearTimeout(client.awayTimer);
+		for (const client of this.clients.values()) if (client.socket) client.socket.close(1001, 'Server shutting down');
 		this.leaderboards.save();
 		return new Promise((resolve) => this.http.close(() => resolve()));
 	}
@@ -206,9 +341,11 @@ class NetworkServer {
 
 	onConnection(socket) {
 		const client = new Client(this, socket);
+		socket.owner = client;
 		this.clients.set(client.id, client);
-		socket.on('message', (data, binary) => this.onMessage(client, data, binary));
-		socket.on('close', () => this.onDisconnect(client));
+		socket.on('message', (data, binary) => this.onMessage(socket.owner, data, binary));
+		socket.on('close', () => this.onDisconnect(socket.owner, socket));
+		this.hook('connect', client);
 	}
 
 	onMessage(client, data, binary) {
@@ -231,7 +368,7 @@ class NetworkServer {
 			client.error('bad_message', 'Message needs a "t" field');
 			return;
 		}
-		if (!client.helloed && message.t !== 'hello' && message.t !== 'ping') {
+		if (!client.helloed && message.t !== 'hello' && message.t !== 'ping' && message.t !== 'info') {
 			client.error('no_hello', 'Send "hello" first', message.r);
 			return;
 		}
@@ -254,29 +391,164 @@ class NetworkServer {
 		header.writeUInt32BE(client.id, 0);
 		const packet = Buffer.concat([header, data]);
 		for (const other of room.players.values()) {
-			if (other !== client) other.socket.send(packet);
+			if (other !== client && other.socket) other.socket.send(packet);
 		}
 	}
 
-	onDisconnect(client) {
+	onDisconnect(client, socket) {
+		if (!client || client.socket !== socket) return;
 		if (!this.clients.has(client.id)) return;
-		this.leaveRoom(client, 'disconnected');
+		client.socket = null;
+		this.leaveQueue(client);
+		if (client.helloed && client.session && this.options.graceMs > 0) {
+			client.away = true;
+			client.awayTimer = setTimeout(() => this.forget(client, 'timeout'), this.options.graceMs);
+			client.awayTimer.unref();
+			if (client.room) {
+				client.room.broadcast({ t: 'peer_away', id: client.id });
+				this.hook('away', client, client.room);
+			}
+			return;
+		}
+		this.forget(client, 'disconnected');
+	}
+
+	forget(client, reason) {
+		clearTimeout(client.awayTimer);
+		client.awayTimer = null;
+		this.leaveQueue(client);
+		this.leaveRoom(client, reason);
 		this.clients.delete(client.id);
+		if (client.session) this.sessions.delete(client.session);
+		if (client.socket) client.socket.close(1000, reason);
+		this.hook('disconnect', client, reason);
+	}
+
+	resume(fresh, session) {
+		const client = this.sessions.get(session);
+		if (!client || client === fresh) return null;
+		clearTimeout(client.awayTimer);
+		client.awayTimer = null;
+		if (client.socket && client.socket !== fresh.socket) {
+			client.socket.owner = null;
+			client.socket.close(4001, 'Session resumed elsewhere');
+		}
+		client.socket = fresh.socket;
+		client.socket.owner = client;
+		client.tokens = fresh.tokens;
+		client.lastRefill = fresh.lastRefill;
+		this.clients.delete(fresh.id);
+		const wasAway = client.away;
+		client.away = false;
+		if (client.room && wasAway) {
+			client.room.broadcast({ t: 'peer_back', id: client.id }, client);
+			this.hook('back', client, client.room);
+		}
+		return client;
+	}
+
+	uniqueName(name, owner) {
+		if (!this.options.uniqueNames) return name;
+		const taken = new Set();
+		for (const client of this.clients.values()) if (client !== owner && client.helloed) taken.add(client.name.toLowerCase());
+		if (!taken.has(name.toLowerCase())) return name;
+		const base = name.slice(0, Math.max(1, this.options.maxNameLength - 4));
+		for (let i = 2; i < 10000; i++) {
+			const candidate = base + i;
+			if (!taken.has(candidate.toLowerCase())) return candidate;
+		}
+		return base + owner.id;
+	}
+
+	queueKey(meta, size) {
+		const keys = Object.keys(meta).sort();
+		return size + '|' + JSON.stringify(keys.map((key) => [key, meta[key]]));
+	}
+
+	joinQueue(client, meta, size, request) {
+		this.leaveQueue(client);
+		this.leaveRoom(client, 'queued');
+		const key = this.queueKey(meta, size);
+		let queue = this.queues.get(key);
+		if (!queue) this.queues.set(key, queue = { meta, size, clients: [] });
+		queue.clients.push(client);
+		client.queue = key;
+		client.send({ t: 'queued', r: request, position: queue.clients.length, size });
+		if (queue.clients.length < size) {
+			for (const other of queue.clients) if (other !== client) other.send({ t: 'queued', position: queue.clients.indexOf(other) + 1, size, waiting: queue.clients.length });
+			return;
+		}
+		const group = queue.clients.splice(0, size);
+		if (queue.clients.length === 0) this.queues.delete(key);
+		const room = this.createRoom(group[0], { maxPlayers: size, meta: Object.assign({}, meta), lockOnStart: true });
+		for (const member of group) {
+			member.queue = null;
+			this.joinRoom(member, room);
+		}
+		for (const member of group) member.send({ t: 'matched', room: room.full(), you: member.id });
+		this.log(`match ${room.id} made for ${group.length} players`);
+	}
+
+	leaveQueue(client) {
+		const key = client.queue;
+		if (!key) return false;
+		client.queue = null;
+		const queue = this.queues.get(key);
+		if (!queue) return false;
+		const index = queue.clients.indexOf(client);
+		if (index >= 0) queue.clients.splice(index, 1);
+		if (queue.clients.length === 0) this.queues.delete(key);
+		return true;
+	}
+
+	canJoin(client, room, message = {}) {
+		if (room.players.has(client.id)) return null;
+		const spectate = message.spectate === true;
+		if (spectate) {
+			if (room.spectatorCount >= this.options.maxSpectators) return { code: 'room_full', message: 'No room for more spectators' };
+		} else if (room.playerCount >= room.maxPlayers) return { code: 'room_full', message: 'Room is full' };
+		if (room.password !== null && room.password !== hashPassword(message.password)) return { code: 'bad_password', message: 'Wrong password' };
+		if (!spectate && room.started && (room.lockOnStart || room.meta.lockOnStart === true)) return { code: 'room_started', message: 'Game already started' };
+		const custom = this.hook('canJoin', client, room, message);
+		if (custom) return typeof custom === 'string' ? { code: 'refused', message: custom } : custom;
+		return null;
 	}
 
 	checkHeartbeats() {
 		const now = Date.now();
 		for (const client of this.clients.values()) {
+			if (!client.socket) continue;
 			if (now - client.socket.lastPong > this.options.heartbeatTimeout) client.socket.close(1001, 'Timed out');
 			else client.socket.ping();
 		}
 	}
 
-	joinRoom(client, room) {
+	joinRoom(client, room, spectate = false) {
+		if (client.room === room) return;
+		this.leaveQueue(client);
 		this.leaveRoom(client, 'switched');
+		client.spectator = spectate === true;
 		room.players.set(client.id, client);
 		client.room = room;
 		room.broadcast({ t: 'peer_join', player: client.info() }, client);
+		this.hook('join', client, room);
+	}
+
+	setHost(room, id) {
+		if (room.host === id) return;
+		const previous = room.host;
+		room.host = id;
+		room.broadcast({ t: 'host', id });
+		this.hook('host', room, previous, id);
+	}
+
+	pickHost(room) {
+		let fallback = null;
+		for (const client of room.players.values()) {
+			if (!client.spectator && !client.away) return client.id;
+			if (fallback === null && !client.spectator) fallback = client.id;
+		}
+		return fallback !== null ? fallback : room.players.keys().next().value;
 	}
 
 	leaveRoom(client, reason = 'left') {
@@ -284,19 +556,22 @@ class NetworkServer {
 		if (!room) return;
 		room.players.delete(client.id);
 		client.room = null;
+		client.spectator = false;
 		if (room.players.size === 0) {
 			this.rooms.delete(room.id);
+			this.hook('leave', client, room, reason);
+			this.hook('roomClose', room);
 			return;
 		}
 		room.broadcast({ t: 'peer_leave', id: client.id, reason });
-		if (room.host === client.id) {
-			room.host = room.players.keys().next().value;
-			room.broadcast({ t: 'host', id: room.host });
-		}
+		if (room.host === client.id) this.setHost(room, this.pickHost(room));
+		this.hook('leave', client, room, reason);
 	}
 
 	stats() {
-		return { version: VERSION, clients: this.clients.size, rooms: this.rooms.size, uptime: Math.round(process.uptime()) };
+		let online = 0;
+		for (const client of this.clients.values()) if (client.helloed && !client.away) online++;
+		return { name: this.options.name, version: VERSION, game: this.options.game, protocol: this.options.protocol, motd: this.options.motd, clients: online, rooms: this.rooms.size, uptime: Math.round(process.uptime()) };
 	}
 
 	publicRooms() {
@@ -345,6 +620,8 @@ class NetworkServer {
 		try {
 			if (request.method === 'GET' && (parts.length === 0 || parts[0] === 'health')) {
 				this.sendJson(response, 200, Object.assign({ ok: true }, this.stats()));
+			} else if (this.hook('http', request, response, parts, url) === true) {
+				return;
 			} else if (request.method === 'GET' && parts[0] === 'rooms' && parts.length === 1) {
 				this.sendJson(response, 200, { rooms: this.publicRooms() });
 			} else if (request.method === 'GET' && parts[0] === 'scores' && parts.length === 2) {
@@ -365,21 +642,66 @@ class NetworkServer {
 
 	registerDefaults() {
 		this.on('hello', function (client, message) {
-			const name = cleanText(message.name, this.options.maxNameLength);
-			if (name) client.name = name;
-			if (isPlainObject(message.data)) client.data = message.data;
-			client.helloed = true;
-			client.send({ t: 'welcome', r: message.r, id: client.id, name: client.name, version: VERSION, motd: this.options.motd, time: Date.now() });
+			if (client.helloed) return client.error('already_hello', 'Already said hello', message.r);
+			const options = this.options;
+			if (options.game !== null && message.game !== undefined && message.game !== options.game) {
+				client.error('wrong_game', 'This server is for ' + options.game, message.r);
+				return client.socket.close(4000, 'Wrong game');
+			}
+			if (options.protocol !== null && message.protocol !== options.protocol) {
+				client.error('protocol', `The game uses protocol ${message.protocol}, this server uses ${options.protocol}. Update the game or the server.`, message.r);
+				return client.socket.close(4000, 'Protocol mismatch');
+			}
+			const refused = this.hook('hello', client, message);
+			if (refused) {
+				client.error('refused', typeof refused === 'string' ? refused : 'Refused', message.r);
+				return client.socket.close(4003, 'Refused');
+			}
+			let target = client;
+			let resumed = false;
+			if (typeof message.session === 'string' && message.session.length > 0) {
+				const old = this.resume(client, message.session);
+				if (old) {
+					target = old;
+					resumed = true;
+				}
+			}
+			if (!resumed) {
+				const name = cleanText(message.name, options.maxNameLength);
+				client.name = this.uniqueName(name || client.name, client);
+				if (isPlainObject(message.data)) client.data = message.data;
+				client.session = crypto.randomBytes(18).toString('base64url');
+				this.sessions.set(client.session, client);
+			}
+			target.helloed = true;
+			target.send({
+				t: 'welcome', r: message.r, id: target.id, name: target.name, session: target.session, resumed,
+				server: options.name, version: VERSION, motd: options.motd, time: Date.now(),
+				limits: { maxPlayers: options.maxPlayersPerRoom, maxSpectators: options.maxSpectators, grace: options.graceMs, maxName: options.maxNameLength, chat: options.chatHistory }
+			});
+			if (resumed && target.room) target.send({ t: 'joined', room: target.room.full(), you: target.id, resumed: true });
+			this.hook(resumed ? 'resume' : 'welcome', target);
+		});
+
+		this.on('bye', function (client) {
+			this.forget(client, 'left');
+		});
+
+		this.on('info', function (client, message) {
+			client.send(Object.assign({ t: 'info', r: message.r }, this.stats()));
 		});
 
 		this.on('ping', function (client, message) {
+			const rtt = Number(message.rtt);
+			if (Number.isFinite(rtt) && rtt >= 0) client.ping = Math.min(99999, Math.round(rtt));
 			client.send({ t: 'pong', r: message.r, time: message.time, server: Date.now() });
 		});
 
 		this.on('rename', function (client, message) {
 			const name = cleanText(message.name, this.options.maxNameLength);
 			if (!name) return client.error('bad_name', 'Invalid name', message.r);
-			client.name = name;
+			client.name = this.uniqueName(name, client);
+			client.send({ t: 'renamed', r: message.r, name: client.name });
 			if (client.room) client.room.broadcast({ t: 'player', id: client.id, name: client.name, data: client.data });
 		});
 
@@ -389,8 +711,9 @@ class NetworkServer {
 
 		this.on('create', function (client, message) {
 			if (this.rooms.size >= this.options.maxRooms) return client.error('server_full', 'Too many rooms', message.r);
-			const room = new Room(this, client, message);
-			this.rooms.set(room.id, room);
+			this.leaveQueue(client);
+			this.leaveRoom(client, 'switched');
+			const room = this.createRoom(client, message);
 			this.joinRoom(client, room);
 			client.send({ t: 'joined', r: message.r, room: room.full(), you: client.id });
 			this.log(`room ${room.id} created by ${client.name}`);
@@ -400,27 +723,49 @@ class NetworkServer {
 			const id = typeof message.id === 'string' ? message.id.toUpperCase() : '';
 			const room = this.rooms.get(id);
 			if (!room) return client.error('no_room', 'Room not found', message.r);
-			if (room.players.has(client.id)) return client.send({ t: 'joined', r: message.r, room: room.full(), you: client.id });
-			if (room.players.size >= room.maxPlayers) return client.error('room_full', 'Room is full', message.r);
-			if (room.password !== null && room.password !== hashPassword(message.password)) return client.error('bad_password', 'Wrong password', message.r);
-			if (room.started && room.meta.lockOnStart === true) return client.error('room_started', 'Game already started', message.r);
-			this.joinRoom(client, room);
+			const problem = this.canJoin(client, room, message);
+			if (problem) return client.error(problem.code, problem.message, message.r);
+			this.joinRoom(client, room, message.spectate === true);
 			client.send({ t: 'joined', r: message.r, room: room.full(), you: client.id });
 		});
 
 		this.on('quick', function (client, message) {
 			const filter = isPlainObject(message.meta) ? message.meta : {};
-			const match = Array.from(this.rooms.values()).find((room) => !room.private && !room.started && room.password === null && room.players.size < room.maxPlayers
-				&& Object.keys(filter).every((key) => room.meta[key] === filter[key]));
-			if (match) {
-				this.joinRoom(client, match);
-				client.send({ t: 'joined', r: message.r, room: match.full(), you: client.id });
+			const candidates = Array.from(this.rooms.values()).filter((room) => !room.private && !room.started && room.password === null && room !== client.room
+				&& Object.keys(filter).every((key) => room.meta[key] === filter[key]) && this.canJoin(client, room, {}) === null);
+			candidates.sort((a, b) => b.playerCount - a.playerCount);
+			if (candidates.length > 0) {
+				this.joinRoom(client, candidates[0]);
+				client.send({ t: 'joined', r: message.r, room: candidates[0].full(), you: client.id });
 				return;
 			}
-			const room = new Room(this, client, { name: message.name, maxPlayers: message.maxPlayers, meta: filter });
-			this.rooms.set(room.id, room);
+			if (this.rooms.size >= this.options.maxRooms) return client.error('server_full', 'Too many rooms', message.r);
+			this.leaveRoom(client, 'switched');
+			const room = this.createRoom(client, { name: message.name, maxPlayers: message.maxPlayers, meta: filter });
 			this.joinRoom(client, room);
 			client.send({ t: 'joined', r: message.r, room: room.full(), you: client.id });
+		});
+
+		this.on('queue', function (client, message) {
+			const meta = isPlainObject(message.meta) ? message.meta : {};
+			const size = Math.max(2, Math.min(this.options.maxPlayersPerRoom, Number(message.size) || 2));
+			this.joinQueue(client, meta, size, message.r);
+		});
+
+		this.on('unqueue', function (client, message) {
+			client.send({ t: 'unqueued', r: message.r, was: this.leaveQueue(client) });
+		});
+
+		this.on('spectate', function (client, message) {
+			const room = client.room;
+			if (!room) return client.error('no_room', 'Join a room first', message.r);
+			const want = message.value === true;
+			if (want === client.spectator) return;
+			if (want && room.spectatorCount >= this.options.maxSpectators) return client.error('room_full', 'No room for more spectators', message.r);
+			if (!want && room.playerCount >= room.maxPlayers) return client.error('room_full', 'Room is full', message.r);
+			client.spectator = want;
+			room.broadcast({ t: 'player', id: client.id, name: client.name, data: client.data, spectator: client.spectator });
+			if (want && room.host === client.id) this.setHost(room, this.pickHost(room));
 		});
 
 		this.on('leave', function (client, message) {
@@ -451,14 +796,18 @@ class NetworkServer {
 			if (!room) return client.error('no_room', 'Join a room first', message.r);
 			const text = cleanText(message.text, 300);
 			if (!text) return;
-			room.broadcast({ t: 'chat', from: client.id, name: client.name, text, time: Date.now() });
+			if (this.hook('chat', client, room, text) === true) return;
+			const packet = { t: 'chat', from: client.id, name: client.name, text, time: Date.now() };
+			room.remember(packet);
+			room.broadcast(packet);
 		});
 
 		this.on('player', function (client, message) {
 			if (!isPlainObject(message.data)) return client.error('bad_data', 'Player data must be an object', message.r);
 			Object.assign(client.data, message.data);
 			for (const key of Object.keys(message.data)) if (message.data[key] === null) delete client.data[key];
-			if (client.room) client.room.broadcast({ t: 'player', id: client.id, name: client.name, data: client.data });
+			if (client.room) client.room.broadcast({ t: 'player', id: client.id, name: client.name, data: client.data, spectator: client.spectator });
+			this.hook('playerData', client, message.data);
 		});
 
 		this.on('state', function (client, message) {
@@ -478,7 +827,8 @@ class NetworkServer {
 			if (isPlainObject(message.meta)) room.meta = message.meta;
 			if (typeof message.name === 'string') room.name = cleanText(message.name, 48) || room.name;
 			if (typeof message.private === 'boolean') room.private = message.private;
-			if (message.maxPlayers !== undefined) room.maxPlayers = Math.max(room.players.size, Math.min(this.options.maxPlayersPerRoom, Number(message.maxPlayers) || room.maxPlayers));
+			if (typeof message.lockOnStart === 'boolean') room.lockOnStart = message.lockOnStart;
+			if (message.maxPlayers !== undefined) room.maxPlayers = Math.max(room.playerCount, Math.min(this.options.maxPlayersPerRoom, Number(message.maxPlayers) || room.maxPlayers));
 			if (message.password !== undefined) room.password = hashPassword(message.password);
 			room.broadcast({ t: 'room', room: room.full() });
 		});
@@ -502,8 +852,10 @@ class NetworkServer {
 			if (!room || room.host !== client.id) return client.error('not_host', 'Only the host can kick', message.r);
 			const target = room.players.get(Number(message.id));
 			if (!target || target === client) return client.error('no_player', 'Player not found', message.r);
+			const reason = cleanText(message.reason, 120);
+			this.hook('kick', room, client, target, reason);
 			this.leaveRoom(target, 'kicked');
-			target.send({ t: 'kicked', reason: cleanText(message.reason, 120) });
+			target.send({ t: 'kicked', reason, room: room.id });
 		});
 
 		this.on('host', function (client, message) {
@@ -511,8 +863,7 @@ class NetworkServer {
 			if (!room || room.host !== client.id) return client.error('not_host', 'Only the host can pass the host', message.r);
 			const target = room.players.get(Number(message.id));
 			if (!target) return client.error('no_player', 'Player not found', message.r);
-			room.host = target.id;
-			room.broadcast({ t: 'host', id: room.host });
+			this.setHost(room, target.id);
 		});
 
 		this.on('score', function (client, message) {
@@ -532,4 +883,4 @@ function createServer(options) {
 	return new NetworkServer(options);
 }
 
-module.exports = { createServer, NetworkServer, VERSION, randomCode, cleanText };
+module.exports = { createServer, NetworkServer, Room, Client, VERSION, randomCode, cleanText, hashPassword, isPlainObject };

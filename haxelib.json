@@ -1,11 +1,11 @@
 {
 	"name": "network",
-	"url": "https://github.com/BrenninhoTools/network",
+	"url": "https://github.com/MultiSliceCrew/network",
 	"license": "MIT",
 	"tags": ["network", "online", "multiplayer", "websocket", "server", "leaderboard", "cross"],
 	"description": "Online multiplayer for Haxe: a WebSocket client with rooms, relay, state sync, chat and leaderboards, plus a dependency free Node.js server.",
-	"version": "1.0.0",
-	"releasenote": "First release.",
+	"version": "1.1.0",
+	"releasenote": "Sessions, spectators, matchmaking, shared pings, chat history, LAN discovery and server plugins.",
 	"classPath": "src",
 	"contributors": ["Brenninho"],
 	"dependencies": {}

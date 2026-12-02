@@ -9,12 +9,16 @@ Online multiplayer for Haxe games. The client is written in Haxe and runs on hxc
 - Host migration, kick, transfer host, start and stop with a shared server clock
 - Latency and server clock estimation for syncing
 - Leaderboards over WebSocket or HTTP, saved to a JSON file
+- Sessions: a dropped player keeps their seat and comes back with the same id
+- Spectators, matchmaking queue, shared pings and chat history
+- LAN server discovery over UDP
+- Server plugins with hooks for game rules
 - Auto reconnect, request timeouts, rate limiting and heartbeats
 
 ## Install
 
 ```
-haxelib git network https://github.com/BrenninhoTools/network
+haxelib git network https://github.com/MultiSliceCrew/network
 ```
 
 ## Server
@@ -37,6 +41,13 @@ node index.js --port 7777 --data data/scores.json --motd "Welcome!"
 | `--max-rooms` | `NETWORK_MAX_ROOMS` | `500` |
 | `--max-players` | `NETWORK_MAX_PLAYERS` | `16` |
 | `--origins` | `NETWORK_ORIGINS` | any origin |
+| `--name` | `NETWORK_NAME` | `Network Server` |
+| `--grace` | `NETWORK_GRACE_MS` | `30000` |
+| `--unique-names` | `NETWORK_UNIQUE_NAMES` | `false` |
+| `--max-spectators` | `NETWORK_MAX_SPECTATORS` | `8` |
+| `--discovery` | `NETWORK_DISCOVERY_PORT` | off |
+| `--discovery-request` | `NETWORK_DISCOVERY_REQUEST` | `NETWORK_DISCOVER` |
+| `--discovery-tag` | `NETWORK_DISCOVERY_TAG` | `network` |
 | `--quiet` | | logs on |
 
 HTTP endpoints: `GET /health`, `GET /rooms`, `GET /scores/<board>?limit=10`, `POST /scores/<board>` with `{"name", "score", "data"}`.
@@ -54,6 +65,30 @@ server.on('roll', function (client, message) {
 });
 server.listen();
 ```
+
+Plugins hook into the server's flow. A hook that returns a value stops the rest:
+
+```js
+server.use({
+	canJoin(client, room, message) {
+		if (room.ext.banned?.has(client.session)) return 'You were removed from this room';
+	},
+	kick(room, host, target) {
+		(room.ext.banned ??= new Set()).add(target.session);
+	},
+	chat(client, room, text) {
+		if (text === '/who') {
+			client.send({ t: 'chat', from: 0, system: true, text: [...room.players.values()].map((p) => p.name).join(', ') });
+			return true;
+		}
+	},
+	join(client, room) {
+		room.system(client.name + ' joined');
+	}
+});
+```
+
+Hooks: `attach`, `connect`, `hello`, `welcome`, `resume`, `canJoin`, `join`, `leave`, `away`, `back`, `chat`, `kick`, `host`, `playerData`, `roomCreate`, `roomClose`, `disconnect`, `http`.
 
 ## Client
 
@@ -94,6 +129,23 @@ client.listRooms(function(rooms) roomList.show(rooms));
 client.setState("speed", 1.5);
 client.kick(playerId, "afk");
 client.leaveRoom();
+```
+
+Sessions, spectators, matchmaking and LAN discovery:
+
+```haxe
+client.autoReconnect = true;
+client.connect(url, "Breno", null, savedSession);
+client.onConnect = function() save(client.session);
+client.onPeerAway = function(player) showToast(player.name + " lost connection");
+
+client.spectateRoom("ABC123");
+client.findMatch({song: "bopeebo"}, 2);
+client.onMatched = function(room) startVersus(room);
+
+var discovery = new network.Discovery(7778);
+discovery.onDone = function(servers) for (server in servers) serverList.add(server.name, server.url);
+discovery.start();
 ```
 
 Leaderboards:

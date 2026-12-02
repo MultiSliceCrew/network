@@ -5,6 +5,42 @@ typedef PlayerInfo =
 	var id:Int;
 	var name:String;
 	var data:Dynamic;
+	var ping:Int;
+	var away:Bool;
+	var spectator:Bool;
+}
+
+typedef ChatMessage =
+{
+	var from:Int;
+	var name:String;
+	var text:String;
+	var system:Bool;
+	var time:Float;
+	var data:Dynamic;
+}
+
+typedef ServerInfo =
+{
+	var name:String;
+	var version:String;
+	var motd:String;
+	var clients:Int;
+	var rooms:Int;
+	var uptime:Float;
+}
+
+typedef DiscoveredServer =
+{
+	var name:String;
+	var host:String;
+	var port:Int;
+	var path:String;
+	var motd:String;
+	var clients:Int;
+	var rooms:Int;
+	var url:String;
+	var data:Dynamic;
 }
 
 typedef RoomSummary =
@@ -12,6 +48,8 @@ typedef RoomSummary =
 	var id:String;
 	var name:String;
 	var players:Int;
+	var spectators:Int;
+	var host:String;
 	var maxPlayers:Int;
 	var locked:Bool;
 	var started:Bool;
@@ -25,6 +63,8 @@ typedef RoomOptions =
 	@:optional var password:String;
 	@:optional var meta:Dynamic;
 	@:optional var isPrivate:Bool;
+	@:optional var lockOnStart:Bool;
+	@:optional var spectate:Bool;
 }
 
 typedef ScoreEntry =
