@@ -1,6 +1,13 @@
 Changelog
 =========
 
+1.2.0
+-----
+
+- `SyncState` replicates per player values to the room: only changed keys are sent at a fixed rate, keyframes for players who join late, removed keys, sequence checks, `onChange`, `onRemove`, and `sample()` to interpolate numbers on the server clock.
+- `Rpc` calls functions on other players with `call`, `broadcast`, `register` and `registerAsync`, with replies, errors, timeouts and calls that fail when the player leaves.
+- `Messenger` interface implemented by `Client` (`hasPeer` added), so both helpers can run on any transport.
+
 1.1.0
 -----
 

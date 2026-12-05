@@ -4,9 +4,9 @@ import haxe.Json;
 import haxe.io.Bytes;
 import network.Types;
 
-class Client
+class Client implements Messenger
 {
-	public static inline var VERSION:String = "1.1.0";
+	public static inline var VERSION:String = "1.2.0";
 
 	public var socket(default, null):WebSocket;
 	public var url(default, null):String;
@@ -174,6 +174,11 @@ class Client
 	public function toLocalTime(serverMs:Float):Float
 	{
 		return serverMs - serverTimeOffset;
+	}
+
+	public function hasPeer(id:Int):Bool
+	{
+		return room != null && room.players.exists(id);
 	}
 
 	public function on(event:String, handler:Int->Dynamic->Void):Void

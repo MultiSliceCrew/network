@@ -14,11 +14,25 @@ Online multiplayer for Haxe games. The client is written in Haxe and runs on hxc
 - LAN server discovery over UDP
 - Server plugins with hooks for game rules
 - Auto reconnect, request timeouts, rate limiting and heartbeats
+- `SyncState` for per player values with delta updates and interpolation, `Rpc` for calls between players
 
 ## Install
 
 ```
 haxelib git network https://github.com/MultiSliceCrew/network
+```
+
+## Sync and RPC
+
+```haxe
+var sync = new SyncState(client, "match", 10);
+sync.set("health", health);
+sync.update(elapsed);
+var opponentHealth = sync.sample(opponentId, "health", 1);
+
+var rpc = new Rpc(client);
+rpc.register("emote", (from, args) -> playEmote(from, args[0]));
+rpc.call(opponentId, "emote", ["hey"], (result, error) -> {});
 ```
 
 ## Server

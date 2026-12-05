@@ -9,6 +9,7 @@ for i in $(seq 1 50); do
   if node -e "fetch('http://127.0.0.1:$NETWORK_PORT/health').then(()=>process.exit(0)).catch(()=>process.exit(1))"; then break; fi
   sleep 0.1
 done
+haxe -cp src -cp tests -main TestSync --interp
 for MAIN in TestClient TestAdvanced; do
   haxe -cp src -cp tests -main $MAIN --interp
   haxe -cp src -cp tests -main $MAIN -js bin/$MAIN.js
