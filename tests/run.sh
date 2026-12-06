@@ -10,7 +10,7 @@ for i in $(seq 1 50); do
   sleep 0.1
 done
 haxe -cp src -cp tests -main TestSync --interp
-for MAIN in TestClient TestAdvanced; do
+for MAIN in TestClient TestAdvanced TestExtras; do
   haxe -cp src -cp tests -main $MAIN --interp
   haxe -cp src -cp tests -main $MAIN -js bin/$MAIN.js
   node bin/$MAIN.js

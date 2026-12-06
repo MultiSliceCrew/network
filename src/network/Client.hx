@@ -74,6 +74,9 @@ class Client implements Messenger
 	public var onMessage:String->Int->Dynamic->Void;
 	public var onBinary:Int->Bytes->Void;
 	public var onRaw:Dynamic->Void;
+	public var onReaction:PlayerInfo->String->Void;
+	public var onCountdown:Float->Float->Dynamic->Void;
+	public var onCountdownCancel:Void->Void;
 
 	var handlers:Map<String, Array<Int->Dynamic->Void>> = new Map();
 	var types:Map<String, Array<Dynamic->Void>> = new Map();
@@ -352,6 +355,30 @@ class Client implements Messenger
 	public function start(?payload:Dynamic, delayMs:Float = 0):Bool
 	{
 		return raw({t: "start", data: payload, delay: delayMs});
+	}
+
+	public function countdown(seconds:Float, ?payload:Dynamic, ?callback:Float->NetworkError->Void):Bool
+	{
+		return request({t: "countdown", seconds: seconds, data: payload}, function(message, error)
+		{
+			if (callback != null) callback(message != null ? toLocalTime(message.at) : 0, error);
+		});
+	}
+
+	public function cancelCountdown():Bool
+	{
+		return raw({t: "countdown", cancel: true});
+	}
+
+	public function countdownRemaining():Float
+	{
+		if (room == null || room.countdownAt <= 0) return 0;
+		return Math.max(0, (room.countdownAt - serverTime()) / 1000);
+	}
+
+	public function react(emote:String):Bool
+	{
+		return raw({t: "react", emote: emote});
 	}
 
 	public function stop(?payload:Dynamic):Bool
@@ -648,8 +675,27 @@ class Client implements Messenger
 					onChat(speaker, entry.text);
 				}
 			case "start":
-				if (room != null) room.started = true;
+				if (room != null)
+				{
+					room.started = true;
+					room.countdownAt = 0;
+				}
 				if (onStart != null) onStart(message.data, toLocalTime(message.at));
+			case "countdown":
+				var at:Float = message.at != null ? message.at : 0;
+				if (room != null) room.countdownAt = at;
+				if (at <= 0)
+				{
+					if (onCountdownCancel != null) onCountdownCancel();
+				}
+				else if (onCountdown != null) onCountdown(toLocalTime(at), message.seconds != null ? message.seconds : 0, message.data);
+			case "react":
+				if (onReaction != null)
+				{
+					var reactor:PlayerInfo = player(message.from);
+					if (reactor == null) reactor = {id: message.from, name: message.name, data: {}, ping: 0, away: false, spectator: false};
+					onReaction(reactor, message.emote);
+				}
 			case "stop":
 				if (room != null) room.started = false;
 				if (onStop != null) onStop(message.data);

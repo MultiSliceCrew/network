@@ -1,6 +1,13 @@
 Changelog
 =========
 
+1.3.0
+-----
+
+- Reactions: `Client.react(emote)` sends a short emote to the room and `onReaction` receives it. The server limits each player with `reactionLimit` per `reactionWindowMs` and has a `react` hook.
+- Countdowns: the host calls `countdown(seconds, payload)` and the server sends `start` with the payload when it ends. `cancelCountdown()`, `countdownRemaining()`, `onCountdown`, `onCountdownCancel`, `Room.countdownAt`, the `countdown` and `countdownEnd` hooks and `maxCountdown`. `stop` and empty rooms cancel the countdown.
+- `Probe` checks servers over HTTP before connecting: `Probe.server(url)` and `Probe.servers(urls)` return whether each is online, its ping, name, players, rooms, game and protocol, sorted from the best server.
+
 1.2.0
 -----
 

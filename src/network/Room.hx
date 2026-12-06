@@ -12,6 +12,7 @@ class Room
 	public var locked(default, null):Bool;
 	public var isPrivate(default, null):Bool;
 	public var started(default, null):Bool;
+	public var countdownAt(default, null):Float = 0;
 	public var meta(default, null):Dynamic;
 	public var state(default, null):Dynamic;
 	public var players(default, null):Map<Int, PlayerInfo> = new Map();
@@ -34,6 +35,7 @@ class Room
 		locked = data.locked == true;
 		isPrivate = Reflect.field(data, "private") == true;
 		started = data.started == true;
+		countdownAt = data.countdown != null ? data.countdown : 0;
 		meta = data.meta != null ? data.meta : {};
 		state = data.state != null ? data.state : {};
 		players.clear();

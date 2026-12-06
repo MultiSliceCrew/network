@@ -6,7 +6,7 @@ const dgram = require('node:dgram');
 const { handleUpgrade } = require('./websocket');
 const { Leaderboards } = require('./leaderboards');
 
-const VERSION = '1.1.0';
+const VERSION = '1.3.0';
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const DEFAULTS = {
@@ -34,6 +34,9 @@ const DEFAULTS = {
 	maxSpectators: 8,
 	chatHistory: 30,
 	discoveryPort: 0,
+	reactionLimit: 4,
+	reactionWindowMs: 2000,
+	maxCountdown: 30,
 	discoveryRequest: 'NETWORK_DISCOVER',
 	discoveryTag: 'network',
 	log: true
@@ -76,6 +79,7 @@ class Client {
 		this.spectator = false;
 		this.ping = 0;
 		this.queue = null;
+		this.reactions = [];
 		this.tokens = server.options.rateBurst;
 		this.lastRefill = Date.now();
 		this.connectedAt = Date.now();
@@ -122,6 +126,8 @@ class Room {
 		this.players = new Map();
 		this.host = owner.id;
 		this.started = false;
+		this.countdownAt = 0;
+		this.countdownTimer = null;
 		this.createdAt = Date.now();
 	}
 
@@ -157,6 +163,7 @@ class Room {
 		return Object.assign(this.summary(), {
 			host: this.host,
 			private: this.private,
+			countdown: this.countdownAt,
 			state: this.state,
 			history: this.history,
 			players: Array.from(this.players.values(), (client) => client.info())
@@ -542,6 +549,31 @@ class NetworkServer {
 		this.hook('host', room, previous, id);
 	}
 
+	clearCountdown(room, announce = false) {
+		if (room.countdownTimer) clearTimeout(room.countdownTimer);
+		const active = room.countdownAt > 0;
+		room.countdownTimer = null;
+		room.countdownAt = 0;
+		if (announce && active) room.broadcast({ t: 'countdown', at: 0, cancelled: true });
+		return active;
+	}
+
+	startCountdown(room, seconds, data) {
+		this.clearCountdown(room);
+		const ms = Math.round(Math.max(0, Math.min(this.options.maxCountdown, seconds)) * 1000);
+		room.countdownAt = Date.now() + ms;
+		const payload = data === undefined ? null : data;
+		room.broadcast({ t: 'countdown', at: room.countdownAt, seconds: ms / 1000, data: payload });
+		room.countdownTimer = setTimeout(() => {
+			room.countdownTimer = null;
+			room.countdownAt = 0;
+			if (!this.rooms.has(room.id)) return;
+			if (this.hook('countdownEnd', room, payload) === false) return;
+			room.started = true;
+			room.broadcast({ t: 'start', data: payload, at: Date.now() });
+		}, ms);
+	}
+
 	pickHost(room) {
 		let fallback = null;
 		for (const client of room.players.values()) {
@@ -558,6 +590,7 @@ class NetworkServer {
 		client.room = null;
 		client.spectator = false;
 		if (room.players.size === 0) {
+			this.clearCountdown(room);
 			this.rooms.delete(room.id);
 			this.hook('leave', client, room, reason);
 			this.hook('roomClose', room);
@@ -840,10 +873,38 @@ class NetworkServer {
 			room.broadcast({ t: 'start', data: message.data === undefined ? null : message.data, at: Date.now() + (Number(message.delay) || 0) });
 		});
 
+		this.on('countdown', function (client, message) {
+			const room = client.room;
+			if (!room || room.host !== client.id) return client.error('not_host', 'Only the host can start a countdown', message.r);
+			if (message.cancel === true) {
+				this.clearCountdown(room, true);
+				return client.send({ t: 'countdown_ok', r: message.r, at: 0 });
+			}
+			const seconds = Number(message.seconds);
+			if (!Number.isFinite(seconds) || seconds < 0) return client.error('bad_countdown', 'Invalid countdown', message.r);
+			if (this.hook('countdown', room, client, seconds) === true) return client.error('refused', 'Countdown refused', message.r);
+			this.startCountdown(room, seconds, message.data);
+			client.send({ t: 'countdown_ok', r: message.r, at: room.countdownAt });
+		});
+
+		this.on('react', function (client, message) {
+			const room = client.room;
+			if (!room) return client.error('no_room', 'Join a room first', message.r);
+			const emote = cleanText(message.emote, 32);
+			if (!emote) return client.error('bad_emote', 'Missing emote', message.r);
+			const now = Date.now();
+			client.reactions = client.reactions.filter((time) => now - time < this.options.reactionWindowMs);
+			if (client.reactions.length >= this.options.reactionLimit) return client.error('slow_down', 'Too many reactions', message.r);
+			if (this.hook('react', client, room, emote) === true) return;
+			client.reactions.push(now);
+			room.broadcast({ t: 'react', from: client.id, name: client.name, emote, time: now });
+		});
+
 		this.on('stop', function (client, message) {
 			const room = client.room;
 			if (!room || room.host !== client.id) return client.error('not_host', 'Only the host can stop', message.r);
 			room.started = false;
+			this.clearCountdown(room, true);
 			room.broadcast({ t: 'stop', data: message.data === undefined ? null : message.data });
 		});
 
