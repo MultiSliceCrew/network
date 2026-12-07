@@ -10,6 +10,20 @@ typedef PlayerInfo =
 	var spectator:Bool;
 }
 
+typedef OnlinePlayerInfo =
+{
+	var id:Int;
+	var name:String;
+	var ping:Int;
+	var away:Bool;
+	var spectator:Bool;
+	var room:Null<String>;
+	var roomName:Null<String>;
+	var inRoom:Bool;
+	var since:Float;
+	var extra:Dynamic;
+}
+
 typedef ChatMessage =
 {
 	var from:Int;

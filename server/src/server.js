@@ -6,7 +6,7 @@ const dgram = require('node:dgram');
 const { handleUpgrade } = require('./websocket');
 const { Leaderboards } = require('./leaderboards');
 
-const VERSION = '1.3.0';
+const VERSION = '1.5.0';
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const DEFAULTS = {
@@ -455,16 +455,59 @@ class NetworkServer {
 	}
 
 	uniqueName(name, owner) {
-		if (!this.options.uniqueNames) return name;
+		const allowed = (candidate) => this.hook('nameAllowed', candidate, owner) !== false;
 		const taken = new Set();
-		for (const client of this.clients.values()) if (client !== owner && client.helloed) taken.add(client.name.toLowerCase());
-		if (!taken.has(name.toLowerCase())) return name;
+		if (this.options.uniqueNames) for (const client of this.clients.values()) if (client !== owner && client.helloed) taken.add(client.name.toLowerCase());
+		const free = (candidate) => !taken.has(candidate.toLowerCase()) && allowed(candidate);
+		if (free(name)) return name;
 		const base = name.slice(0, Math.max(1, this.options.maxNameLength - 4));
 		for (let i = 2; i < 10000; i++) {
 			const candidate = base + i;
-			if (!taken.has(candidate.toLowerCase())) return candidate;
+			if (free(candidate)) return candidate;
 		}
 		return base + owner.id;
+	}
+
+	setName(client, name, force = false) {
+		const cleaned = cleanText(name, this.options.maxNameLength);
+		if (!cleaned) return null;
+		if (force && this.options.uniqueNames) {
+			for (const other of this.clients.values()) {
+				if (other === client || !other.helloed || other.name.toLowerCase() !== cleaned.toLowerCase()) continue;
+				this.setName(other, other.name, false);
+			}
+			client.name = cleaned;
+		} else {
+			client.name = this.uniqueName(cleaned, client);
+		}
+		client.send({ t: 'renamed', name: client.name });
+		if (client.room) client.room.broadcast({ t: 'player', id: client.id, name: client.name, data: client.data, spectator: client.spectator });
+		return client.name;
+	}
+
+	onlinePlayers(viewer, limit = 200) {
+		const list = [];
+		for (const client of this.clients.values()) {
+			if (!client.helloed) continue;
+			const room = client.room;
+			const visible = room && !room.private;
+			const entry = {
+				id: client.id,
+				name: client.name,
+				ping: client.ping,
+				away: client.away,
+				spectator: client.spectator,
+				room: visible ? room.id : null,
+				roomName: visible ? room.name : null,
+				inRoom: room !== null,
+				since: client.connectedAt
+			};
+			const extra = this.hook('playerInfo', client, viewer);
+			if (isPlainObject(extra)) Object.assign(entry, extra);
+			list.push(entry);
+			if (list.length >= limit) break;
+		}
+		return list;
 	}
 
 	queueKey(meta, size) {
@@ -736,6 +779,11 @@ class NetworkServer {
 			client.name = this.uniqueName(name, client);
 			client.send({ t: 'renamed', r: message.r, name: client.name });
 			if (client.room) client.room.broadcast({ t: 'player', id: client.id, name: client.name, data: client.data });
+		});
+
+		this.on('players', function (client, message) {
+			const players = this.onlinePlayers(client, Math.min(500, Math.max(1, Number(message.limit) || 200)));
+			client.send({ t: 'players', r: message.r, players, total: this.stats().clients });
 		});
 
 		this.on('list', function (client, message) {

@@ -74,6 +74,7 @@ class Client implements Messenger
 	public var onMessage:String->Int->Dynamic->Void;
 	public var onBinary:Int->Bytes->Void;
 	public var onRaw:Dynamic->Void;
+	public var onRenamed:String->Void;
 	public var onReaction:PlayerInfo->String->Void;
 	public var onCountdown:Float->Float->Dynamic->Void;
 	public var onCountdownCancel:Void->Void;
@@ -231,6 +232,35 @@ class Client implements Messenger
 		{
 			if (error != null) return;
 			if (callback != null) callback(message.rooms);
+		});
+	}
+
+	/**
+		Everyone connected to the server, with their room and ping. Extra fields from server plugins are in `extra`.
+	**/
+	public function listPlayers(callback:Array<OnlinePlayerInfo>->Int->Void, limit:Int = 200):Void
+	{
+		request({t: "players", limit: limit}, function(message, error)
+		{
+			if (error != null || message == null)
+			{
+				callback([], 0);
+				return;
+			}
+			var list:Array<Dynamic> = message.players != null ? message.players : [];
+			var players:Array<OnlinePlayerInfo> = [for (entry in list) {
+				id: Std.int(entry.id),
+				name: Std.string(entry.name),
+				ping: entry.ping != null ? Std.int(entry.ping) : 0,
+				away: entry.away == true,
+				spectator: entry.spectator == true,
+				room: entry.room,
+				roomName: entry.roomName,
+				inRoom: entry.inRoom == true,
+				since: entry.since != null ? entry.since : 0,
+				extra: entry
+			}];
+			callback(players, message.total != null ? Std.int(message.total) : players.length);
 		});
 	}
 
@@ -587,6 +617,7 @@ class Client implements Messenger
 			case "left":
 			case "renamed":
 				name = message.name;
+				if (onRenamed != null) onRenamed(name);
 			case "room":
 				if (room != null)
 				{

@@ -1,6 +1,13 @@
 Changelog
 =========
 
+1.5.0
+-----
+
+- Online player list: the `players` message and `Client.listPlayers(callback)` return everyone on the server with their ping, away state and public room. The `playerInfo` hook adds fields, which the client keeps in `extra`.
+- The `nameAllowed` hook lets plugins reserve names, for accounts. `uniqueName` respects it even without `uniqueNames`.
+- `server.setName(client, name, force)` renames a player from the server; with `force` anyone else using the name is moved off it. `Client.onRenamed` is called when the server changes your name.
+
 1.4.0
 -----
 
