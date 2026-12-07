@@ -27,7 +27,7 @@ class Probe
 		return result + "/health";
 	}
 
-	public static function server(url:String, callback:ProbeResult->Void):Void
+	public static function server(url:String, callback:ProbeResult->Void, ?timeoutSeconds:Float):Void
 	{
 		var started:Float = haxe.Timer.stamp();
 		Http.getJson(healthUrl(url), function(data:Dynamic)
@@ -57,7 +57,7 @@ class Probe
 		}, function(error:String)
 		{
 			callback({url: url, online: false, ping: -1, info: null, game: null, protocol: null, error: error});
-		});
+		}, timeoutSeconds);
 	}
 
 	public static function servers(urls:Array<String>, callback:Array<ProbeResult>->Void):Void

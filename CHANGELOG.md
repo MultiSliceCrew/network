@@ -1,6 +1,12 @@
 Changelog
 =========
 
+1.4.0
+-----
+
+- `ServerList` keeps a list of public servers from JSON text, files or URLs (`load`, `loadData`, `fetch`, `add`, `remove`), checks each one for ping, players, rooms and version with `refresh`, marks servers made for another game or protocol, sorts them with `sorted` and picks the best with `best`.
+- `Http.timeout` and a per request timeout on `Http.request`, `Http.getJson` and `Probe.server`, so sleeping free cloud hosts have time to wake up.
+
 1.3.0
 -----
 

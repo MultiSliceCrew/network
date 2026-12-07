@@ -4,14 +4,19 @@ import haxe.Json;
 
 class Http
 {
+	/**
+		Seconds to wait for a server before giving up. Sleeping cloud hosts can take a while to wake.
+	**/
+	public static var timeout:Float = 10;
+
 	static var completed:Array<Void->Void> = [];
 	#if (!js && target.threaded)
 	static var lock:sys.thread.Mutex = new sys.thread.Mutex();
 	#end
 
-	public static function getJson(url:String, onResult:Dynamic->Void, ?onError:String->Void):Void
+	public static function getJson(url:String, onResult:Dynamic->Void, ?onError:String->Void, ?timeoutSeconds:Float):Void
 	{
-		request(url, "GET", null, onResult, onError);
+		request(url, "GET", null, onResult, onError, timeoutSeconds);
 	}
 
 	public static function postJson(url:String, body:Dynamic, onResult:Dynamic->Void, ?onError:String->Void):Void
@@ -19,12 +24,13 @@ class Http
 		request(url, "POST", body, onResult, onError);
 	}
 
-	public static function request(url:String, method:String, body:Dynamic, onResult:Dynamic->Void, ?onError:String->Void):Void
+	public static function request(url:String, method:String, body:Dynamic, onResult:Dynamic->Void, ?onError:String->Void, ?timeoutSeconds:Float):Void
 	{
+		var wait:Float = timeoutSeconds != null && timeoutSeconds > 0 ? timeoutSeconds : timeout;
 		#if (!js && target.threaded)
-		sys.thread.Thread.create(function() perform(url, method, body, onResult, onError));
+		sys.thread.Thread.create(function() perform(url, method, body, onResult, onError, wait));
 		#else
-		perform(url, method, body, onResult, onError);
+		perform(url, method, body, onResult, onError, wait);
 		#end
 	}
 
@@ -54,12 +60,14 @@ class Http
 		#end
 	}
 
-	static function perform(url:String, method:String, body:Dynamic, onResult:Dynamic->Void, onError:String->Void):Void
+	static function perform(url:String, method:String, body:Dynamic, onResult:Dynamic->Void, onError:String->Void, wait:Float):Void
 	{
 		#if js
 		if (js.Syntax.typeof(js.Syntax.code("fetch")) == "function")
 		{
 			var init:Dynamic = {method: method, headers: {Accept: "application/json"}};
+			if (js.Syntax.typeof(js.Syntax.code("AbortSignal")) != "undefined" && js.Syntax.code("typeof AbortSignal.timeout") == "function")
+				init.signal = js.Syntax.code("AbortSignal.timeout({0})", Std.int(wait * 1000));
 			if (body != null)
 			{
 				init.body = Json.stringify(body);
@@ -94,6 +102,9 @@ class Http
 		#end
 
 		var http:haxe.Http = new haxe.Http(url);
+		#if sys
+		http.cnxTimeout = wait;
+		#end
 		http.setHeader("Accept", "application/json");
 		var failed:Bool = false;
 
