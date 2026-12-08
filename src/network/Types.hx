@@ -94,3 +94,31 @@ typedef NetworkError =
 	var code:String;
 	var message:String;
 }
+
+typedef InviteInfo =
+{
+	var from:Int;
+	var name:String;
+	var room:RoomSummary;
+	var expires:Float;
+}
+
+typedef VoteInfo =
+{
+	var id:String;
+	var question:String;
+	var options:Array<Dynamic>;
+	var endsAt:Float;
+	var counts:Array<Int>;
+	var from:Int;
+}
+
+typedef VoteResult =
+{
+	var id:String;
+	var counts:Array<Int>;
+	var winner:Int;
+	var option:Dynamic;
+	var tie:Bool;
+	var reason:String;
+}

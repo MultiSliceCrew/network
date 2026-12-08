@@ -17,6 +17,7 @@ class Room
 	public var state(default, null):Dynamic;
 	public var players(default, null):Map<Int, PlayerInfo> = new Map();
 	public var history(default, null):Array<ChatMessage> = [];
+	public var vote:Null<VoteInfo> = null;
 
 	public var playerCount(get, never):Int;
 	public var spectatorCount(get, never):Int;
@@ -45,6 +46,15 @@ class Room
 				players.set(player.id, Room.toPlayer(player));
 		var chat:Array<Dynamic> = data.history;
 		history = chat != null ? [for (entry in chat) Room.toChat(entry)] : [];
+		var active:Dynamic = data.vote;
+		vote = active != null ? {
+			id: active.id,
+			question: active.question != null ? active.question : "",
+			options: active.options != null ? active.options : [],
+			endsAt: active.endsAt != null ? active.endsAt : 0,
+			counts: active.counts != null ? active.counts : [],
+			from: active.from != null ? active.from : -1
+		} : null;
 	}
 
 	public static function toPlayer(data:Dynamic):PlayerInfo

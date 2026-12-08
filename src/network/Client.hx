@@ -78,6 +78,14 @@ class Client implements Messenger
 	public var onReaction:PlayerInfo->String->Void;
 	public var onCountdown:Float->Float->Dynamic->Void;
 	public var onCountdownCancel:Void->Void;
+	public var onWhisper:Int->String->String->Void;
+	public var onInvite:InviteInfo->Void;
+	public var onInviteAnswer:Int->String->Bool->Void;
+	public var onVoteStart:VoteInfo->Void;
+	public var onVoteUpdate:VoteInfo->Void;
+	public var onVoteEnd:VoteResult->Void;
+	public var invites(default, null):Map<String, InviteInfo> = new Map();
+	public var blocked(default, null):Map<Int, Bool> = new Map();
 
 	var handlers:Map<String, Array<Int->Dynamic->Void>> = new Map();
 	var types:Map<String, Array<Dynamic->Void>> = new Map();
@@ -411,6 +419,99 @@ class Client implements Messenger
 		return raw({t: "react", emote: emote});
 	}
 
+	public function whisper(to:Dynamic, text:String, ?callback:Int->NetworkError->Void):Bool
+	{
+		return request({t: "whisper", to: to, text: text}, function(message, error)
+		{
+			if (callback != null) callback(message != null ? message.to : -1, error);
+		});
+	}
+
+	public function invite(to:Dynamic, ?callback:Int->NetworkError->Void):Bool
+	{
+		return request({t: "invite", to: to}, function(message, error)
+		{
+			if (callback != null) callback(message != null ? message.to : -1, error);
+		});
+	}
+
+	public function acceptInvite(roomId:String, ?callback:Room->NetworkError->Void, spectate:Bool = false):Bool
+	{
+		invites.remove(roomId);
+		return request({t: "accept", room: roomId, spectate: spectate}, joinCallback(callback));
+	}
+
+	public function declineInvite(roomId:String):Bool
+	{
+		invites.remove(roomId);
+		return request({t: "decline", room: roomId});
+	}
+
+	public function pendingInvites():Array<InviteInfo>
+	{
+		var now:Float = haxe.Timer.stamp() * 1000;
+		var result:Array<InviteInfo> = [];
+		for (key => invite in invites)
+		{
+			if (invite.expires < now) invites.remove(key);
+			else
+				result.push(invite);
+		}
+		return result;
+	}
+
+	public function block(target:Dynamic, ?callback:Bool->NetworkError->Void):Bool
+	{
+		return setBlocked(target, true, callback);
+	}
+
+	public function unblock(target:Dynamic, ?callback:Bool->NetworkError->Void):Bool
+	{
+		return setBlocked(target, false, callback);
+	}
+
+	function setBlocked(target:Dynamic, value:Bool, ?callback:Bool->NetworkError->Void):Bool
+	{
+		return request({t: "block", to: target, unblock: !value}, function(message, error)
+		{
+			if (message != null)
+			{
+				if (message.blocked == true) blocked.set(message.id, true);
+				else
+					blocked.remove(message.id);
+			}
+			if (callback != null) callback(message != null && message.blocked == true, error);
+		});
+	}
+
+	public function startVote(options:Array<Dynamic>, ?question:String, seconds:Float = 20, anonymous:Bool = true, tieBreak:String = "random",
+			?callback:String->NetworkError->Void):Bool
+	{
+		return request({t: "vote", options: options, question: question, seconds: seconds, anonymous: anonymous, tieBreak: tieBreak}, function(message, error)
+		{
+			if (callback != null) callback(message != null ? message.id : null, error);
+		});
+	}
+
+	public function cancelVote():Bool
+	{
+		return request({t: "vote", cancel: true});
+	}
+
+	public function vote(option:Int, ?callback:Int->NetworkError->Void):Bool
+	{
+		return request({t: "ballot", option: option, id: room != null && room.vote != null ? room.vote.id : null}, function(message, error)
+		{
+			if (callback != null) callback(message != null ? message.option : -1, error);
+		});
+	}
+
+	public function voteRemaining():Float
+	{
+		if (room == null || room.vote == null) return 0;
+		return Math.max(0, (room.vote.endsAt - serverTime()) / 1000);
+	}
+
 	public function stop(?payload:Dynamic):Bool
 	{
 		return raw({t: "stop", data: payload});
@@ -727,6 +828,46 @@ class Client implements Messenger
 					if (reactor == null) reactor = {id: message.from, name: message.name, data: {}, ping: 0, away: false, spectator: false};
 					onReaction(reactor, message.emote);
 				}
+			case "whisper":
+				if (!blocked.exists(message.from) && onWhisper != null) onWhisper(message.from, message.name, message.text);
+			case "invite":
+				var info:InviteInfo = {
+					from: message.from,
+					name: message.name,
+					room: message.room,
+					expires: toLocalTime(message.expires)
+				};
+				invites.set(info.room.id, info);
+				if (onInvite != null) onInvite(info);
+			case "invite_answer":
+				if (onInviteAnswer != null) onInviteAnswer(message.id, message.name, message.accepted == true);
+			case "vote_start":
+				var started:VoteInfo = {
+					id: message.id,
+					question: message.question != null ? message.question : "",
+					options: message.options != null ? message.options : [],
+					endsAt: message.endsAt,
+					counts: [for (_ in 0...(message.options != null ? (message.options : Array<Dynamic>).length : 0)) 0],
+					from: message.from
+				};
+				if (room != null) room.vote = started;
+				if (onVoteStart != null) onVoteStart(started);
+			case "vote_update":
+				if (room != null && room.vote != null && room.vote.id == message.id)
+				{
+					room.vote.counts = message.counts;
+					if (onVoteUpdate != null) onVoteUpdate(room.vote);
+				}
+			case "vote_end":
+				if (room != null) room.vote = null;
+				if (onVoteEnd != null) onVoteEnd({
+					id: message.id,
+					counts: message.counts != null ? message.counts : [],
+					winner: message.winner != null ? message.winner : -1,
+					option: message.option,
+					tie: message.tie == true,
+					reason: message.reason != null ? message.reason : ""
+				});
 			case "stop":
 				if (room != null) room.started = false;
 				if (onStop != null) onStop(message.data);
