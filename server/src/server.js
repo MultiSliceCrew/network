@@ -6,7 +6,7 @@ const dgram = require('node:dgram');
 const { handleUpgrade } = require('./websocket');
 const { Leaderboards } = require('./leaderboards');
 
-const VERSION = '1.5.0';
+const VERSION = '1.6.0';
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const DEFAULTS = {
@@ -35,6 +35,8 @@ const DEFAULTS = {
 	chatHistory: 30,
 	discoveryPort: 0,
 	reactionLimit: 4,
+	whisperLimit: 5,
+	inviteMs: 60000,
 	reactionWindowMs: 2000,
 	maxCountdown: 30,
 	discoveryRequest: 'NETWORK_DISCOVER',
@@ -83,6 +85,9 @@ class Client {
 		this.tokens = server.options.rateBurst;
 		this.lastRefill = Date.now();
 		this.connectedAt = Date.now();
+		this.blocked = new Set();
+		this.invites = new Map();
+		this.whispers = [];
 	}
 
 	send(message) {
@@ -128,6 +133,7 @@ class Room {
 		this.started = false;
 		this.countdownAt = 0;
 		this.countdownTimer = null;
+		this.vote = null;
 		this.createdAt = Date.now();
 	}
 
@@ -166,6 +172,7 @@ class Room {
 			countdown: this.countdownAt,
 			state: this.state,
 			history: this.history,
+			vote: this.vote ? { id: this.vote.id, question: this.vote.question, options: this.vote.options, endsAt: this.vote.endsAt, counts: this.server.voteCounts(this.vote) } : null,
 			players: Array.from(this.players.values(), (client) => client.info())
 		});
 	}
@@ -557,11 +564,83 @@ class NetworkServer {
 		if (spectate) {
 			if (room.spectatorCount >= this.options.maxSpectators) return { code: 'room_full', message: 'No room for more spectators' };
 		} else if (room.playerCount >= room.maxPlayers) return { code: 'room_full', message: 'Room is full' };
-		if (room.password !== null && room.password !== hashPassword(message.password)) return { code: 'bad_password', message: 'Wrong password' };
+		const invited = this.validInvite(client, room);
+		if (!invited && room.password !== null && room.password !== hashPassword(message.password)) return { code: 'bad_password', message: 'Wrong password' };
 		if (!spectate && room.started && (room.lockOnStart || room.meta.lockOnStart === true)) return { code: 'room_started', message: 'Game already started' };
 		const custom = this.hook('canJoin', client, room, message);
 		if (custom) return typeof custom === 'string' ? { code: 'refused', message: custom } : custom;
 		return null;
+	}
+
+	findByName(name) {
+		const wanted = String(name || '').toLowerCase();
+		if (!wanted) return null;
+		for (const client of this.clients.values()) if (client.helloed && client.name.toLowerCase() === wanted) return client;
+		return null;
+	}
+
+	findTarget(message) {
+		if (message.to !== undefined && message.to !== null && message.to !== '') {
+			const byId = Number.isFinite(Number(message.to)) ? this.findClient(message.to) : null;
+			if (byId && byId.helloed) return byId;
+			return this.findByName(message.to);
+		}
+		return null;
+	}
+
+	validInvite(client, room) {
+		const invite = client.invites.get(room.id);
+		if (!invite) return false;
+		if (Date.now() > invite.expires) {
+			client.invites.delete(room.id);
+			return false;
+		}
+		return true;
+	}
+
+	clearVote(room) {
+		if (room.vote && room.vote.timer) clearTimeout(room.vote.timer);
+		room.vote = null;
+	}
+
+	voteCounts(vote) {
+		const counts = vote.options.map(() => 0);
+		for (const choice of vote.ballots.values()) if (choice >= 0 && choice < counts.length) counts[choice]++;
+		return counts;
+	}
+
+	countVote(room) {
+		const vote = room.vote;
+		if (!vote) return;
+		for (const id of Array.from(vote.ballots.keys())) if (!room.players.has(id)) vote.ballots.delete(id);
+		let voters = 0;
+		for (const player of room.players.values()) if (!player.spectator) voters++;
+		if (voters > 0 && vote.ballots.size >= voters) this.endVote(room, 'everyone');
+	}
+
+	endVote(room, reason) {
+		const vote = room.vote;
+		if (!vote) return;
+		const counts = this.voteCounts(vote);
+		let best = -1;
+		let winner = -1;
+		let tie = false;
+		counts.forEach((count, index) => {
+			if (count > best) {
+				best = count;
+				winner = index;
+				tie = false;
+			} else if (count === best) tie = true;
+		});
+		if (best <= 0) winner = -1;
+		else if (tie && vote.tieBreak === 'random') {
+			const tied = counts.map((count, index) => (count === best ? index : -1)).filter((index) => index >= 0);
+			winner = tied[Math.floor(Math.random() * tied.length)];
+			tie = false;
+		} else if (tie && vote.tieBreak === 'none') winner = -1;
+		this.clearVote(room);
+		room.broadcast({ t: 'vote_end', id: vote.id, counts, winner, tie, reason, option: winner >= 0 ? vote.options[winner] : null });
+		this.hook('voteEnd', room, vote, winner, counts);
 	}
 
 	checkHeartbeats() {
@@ -632,7 +711,9 @@ class NetworkServer {
 		room.players.delete(client.id);
 		client.room = null;
 		client.spectator = false;
+		if (room.vote) this.countVote(room);
 		if (room.players.size === 0) {
+			this.clearVote(room);
 			this.clearCountdown(room);
 			this.rooms.delete(room.id);
 			this.hook('leave', client, room, reason);
@@ -954,6 +1035,114 @@ class NetworkServer {
 			room.started = false;
 			this.clearCountdown(room, true);
 			room.broadcast({ t: 'stop', data: message.data === undefined ? null : message.data });
+		});
+
+		this.on('whisper', function (client, message) {
+			const target = this.findTarget(message);
+			if (!target || target === client) return client.error('no_player', 'Player not found', message.r);
+			const text = cleanText(message.text, 300);
+			if (!text) return client.error('bad_text', 'Empty message', message.r);
+			const now = Date.now();
+			client.whispers = client.whispers.filter((time) => now - time < 10000);
+			if (client.whispers.length >= this.options.whisperLimit) return client.error('slow_down', 'Too many private messages', message.r);
+			if (this.hook('whisper', client, target, text) === true) return client.error('refused', 'Message refused', message.r);
+			client.whispers.push(now);
+			if (!target.blocked.has(client.id)) target.send({ t: 'whisper', from: client.id, name: client.name, text, time: now });
+			client.send({ t: 'whisper_ok', r: message.r, to: target.id, name: target.name, time: now });
+		});
+
+		this.on('invite', function (client, message) {
+			const room = client.room;
+			if (!room) return client.error('no_room', 'Join a room first', message.r);
+			const target = this.findTarget(message);
+			if (!target || target === client) return client.error('no_player', 'Player not found', message.r);
+			if (target.room === room) return client.error('already_here', 'That player is already in the room', message.r);
+			if (this.hook('invite', client, target, room) === true) return client.error('refused', 'Invite refused', message.r);
+			const expires = Date.now() + this.options.inviteMs;
+			target.invites.set(room.id, { from: client.id, expires });
+			if (!target.blocked.has(client.id)) target.send({ t: 'invite', from: client.id, name: client.name, room: room.summary(), expires });
+			client.send({ t: 'invite_ok', r: message.r, to: target.id, name: target.name, expires });
+		});
+
+		this.on('accept', function (client, message) {
+			const id = typeof message.room === 'string' ? message.room.toUpperCase() : '';
+			const room = this.rooms.get(id);
+			if (!room || !this.validInvite(client, room)) return client.error('no_invite', 'The invite expired', message.r);
+			const problem = this.canJoin(client, room, message);
+			if (problem) return client.error(problem.code, problem.message, message.r);
+			const invite = client.invites.get(room.id);
+			client.invites.delete(room.id);
+			this.leaveQueue(client);
+			this.joinRoom(client, room, message.spectate === true);
+			client.send({ t: 'joined', r: message.r, room: room.full(), you: client.id });
+			const inviter = this.findClient(invite.from);
+			if (inviter) inviter.send({ t: 'invite_answer', id: client.id, name: client.name, room: room.id, accepted: true });
+		});
+
+		this.on('decline', function (client, message) {
+			const id = typeof message.room === 'string' ? message.room.toUpperCase() : '';
+			const invite = client.invites.get(id);
+			client.invites.delete(id);
+			if (invite) {
+				const inviter = this.findClient(invite.from);
+				if (inviter) inviter.send({ t: 'invite_answer', id: client.id, name: client.name, room: id, accepted: false });
+			}
+			client.send({ t: 'decline_ok', r: message.r });
+		});
+
+		this.on('block', function (client, message) {
+			const target = this.findTarget(message);
+			if (!target) return client.error('no_player', 'Player not found', message.r);
+			if (message.unblock === true) client.blocked.delete(target.id);
+			else client.blocked.add(target.id);
+			client.send({ t: 'block_ok', r: message.r, id: target.id, blocked: client.blocked.has(target.id) });
+		});
+
+		this.on('vote', function (client, message) {
+			const room = client.room;
+			if (!room || room.host !== client.id) return client.error('not_host', 'Only the host can start a vote', message.r);
+			if (message.cancel === true) {
+				if (room.vote) {
+					const id = room.vote.id;
+					this.clearVote(room);
+					room.broadcast({ t: 'vote_end', id, counts: [], winner: -1, tie: false, reason: 'cancelled', option: null });
+				}
+				return client.send({ t: 'vote_ok', r: message.r, id: null });
+			}
+			const options = Array.isArray(message.options) ? message.options.slice(0, 16).map((option) => (typeof option === 'string' ? cleanText(option, 64) : option)) : [];
+			if (options.length < 2) return client.error('bad_vote', 'A vote needs two options or more', message.r);
+			const seconds = Math.max(3, Math.min(300, Number(message.seconds) || 20));
+			this.clearVote(room);
+			const vote = {
+				id: randomCode(8),
+				question: cleanText(message.question, 120),
+				options,
+				ballots: new Map(),
+				endsAt: Date.now() + seconds * 1000,
+				anonymous: message.anonymous !== false,
+				tieBreak: ['random', 'none', 'first'].includes(message.tieBreak) ? message.tieBreak : 'random',
+				timer: null
+			};
+			vote.timer = setTimeout(() => this.endVote(room, 'time'), seconds * 1000);
+			room.vote = vote;
+			room.broadcast({ t: 'vote_start', id: vote.id, question: vote.question, options: vote.options, endsAt: vote.endsAt, from: client.id });
+			client.send({ t: 'vote_ok', r: message.r, id: vote.id });
+		});
+
+		this.on('ballot', function (client, message) {
+			const room = client.room;
+			const vote = room ? room.vote : null;
+			if (!vote || (message.id !== undefined && message.id !== vote.id)) return client.error('no_vote', 'There is no vote right now', message.r);
+			if (client.spectator) return client.error('spectator', 'Spectators cannot vote', message.r);
+			const choice = Number(message.option);
+			if (!Number.isInteger(choice) || choice < -1 || choice >= vote.options.length) return client.error('bad_option', 'Invalid option', message.r);
+			if (choice === -1) vote.ballots.delete(client.id);
+			else vote.ballots.set(client.id, choice);
+			const update = { t: 'vote_update', id: vote.id, counts: this.voteCounts(vote) };
+			if (!vote.anonymous) update.ballots = Object.fromEntries(vote.ballots);
+			room.broadcast(update);
+			client.send({ t: 'ballot_ok', r: message.r, option: choice });
+			this.countVote(room);
 		});
 
 		this.on('kick', function (client, message) {
