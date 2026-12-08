@@ -1,6 +1,15 @@
 Changelog
 =========
 
+1.6.0
+-----
+
+- Private messages: `Client.whisper(to, text)` sends to a player by id or name anywhere on the server, `onWhisper` receives them, limited by `whisperLimit` per 10 seconds.
+- Invites: `Client.invite(to)` asks a player to join your room, even a private room with a password. The guest gets `onInvite`, `pendingInvites()`, `acceptInvite(room)` or `declineInvite(room)`, and the host hears back through `onInviteAnswer`. Invites last `inviteMs`.
+- `Client.block` and `unblock` stop whispers and invites from a player.
+- Room votes: the host calls `startVote(options, question, seconds)`, players answer with `vote(option)`, everyone gets `onVoteStart`, `onVoteUpdate` and `onVoteEnd` with the counts and the winner. Votes end early when every player voted, spectators cannot vote, ties are broken at random by default, and a room's active vote comes with the room to players who join late.
+- Server hooks `whisper`, `invite` and `voteEnd`.
+
 1.5.0
 -----
 
