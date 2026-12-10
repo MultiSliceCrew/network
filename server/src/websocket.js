@@ -198,16 +198,35 @@ class WebSocketConnection extends EventEmitter {
 	}
 
 	send(data) {
-		if (Buffer.isBuffer(data) || data instanceof Uint8Array) return this.write(OPCODES.BINARY, Buffer.from(data));
-		return this.write(OPCODES.TEXT, String(data));
+		if (Buffer.isBuffer(data) || data instanceof Uint8Array) {
+			this.flush();
+			return this.write(OPCODES.BINARY, Buffer.from(data));
+		}
+		const text = String(data);
+		if (!this.batching) return this.write(OPCODES.TEXT, text);
+		if (!this.open || this.socket.destroyed) return false;
+		if (this.pending === undefined) this.pending = [];
+		this.pending.push(text);
+		if (this.pending.length === 1) setImmediate(() => this.flush());
+		return true;
+	}
+
+	flush() {
+		const pending = this.pending;
+		if (!pending || pending.length === 0) return;
+		this.pending = [];
+		if (pending.length === 1) this.write(OPCODES.TEXT, pending[0]);
+		else this.write(OPCODES.TEXT, '{"t":"batch","m":[' + pending.join(',') + ']}');
 	}
 
 	ping() {
+		this.flush();
 		return this.write(OPCODES.PING, Buffer.alloc(0));
 	}
 
 	close(code = 1000, reason = '') {
 		if (!this.open) return;
+		this.flush();
 		if (!this.closeSent) {
 			this.closeSent = true;
 			const text = Buffer.from(String(reason).slice(0, 120));

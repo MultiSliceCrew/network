@@ -6,7 +6,7 @@ const dgram = require('node:dgram');
 const { handleUpgrade } = require('./websocket');
 const { Leaderboards } = require('./leaderboards');
 
-const VERSION = '1.6.0';
+const VERSION = '1.7.0';
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const DEFAULTS = {
@@ -831,9 +831,10 @@ class NetworkServer {
 				this.sessions.set(client.session, client);
 			}
 			target.helloed = true;
+			if (Array.isArray(message.features) && message.features.includes('batch') && target.socket) target.socket.batching = true;
 			target.send({
 				t: 'welcome', r: message.r, id: target.id, name: target.name, session: target.session, resumed,
-				server: options.name, version: VERSION, motd: options.motd, time: Date.now(),
+				server: options.name, version: VERSION, motd: options.motd, time: Date.now(), features: ['batch'],
 				limits: { maxPlayers: options.maxPlayersPerRoom, maxSpectators: options.maxSpectators, grace: options.graceMs, maxName: options.maxNameLength, chat: options.chatHistory }
 			});
 			if (resumed && target.room) target.send({ t: 'joined', room: target.room.full(), you: target.id, resumed: true });
