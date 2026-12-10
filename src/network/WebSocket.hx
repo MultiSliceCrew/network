@@ -15,6 +15,13 @@ class WebSocket
 {
 	public static var verifyCertificates:Bool = true;
 	public static var connectTimeout:Float = 10;
+	public static var dnsCacheSeconds:Float = 300;
+	public static var readBufferSize:Int = 16384;
+
+	#if (!js && target.threaded)
+	static var dnsCache:Map<String, {host:sys.net.Host, time:Float}> = new Map();
+	static var dnsLock:sys.thread.Mutex = new sys.thread.Mutex();
+	#end
 
 	public var url(default, null):String;
 	public var state(default, null):WebSocketState = CLOSED;
@@ -36,6 +43,57 @@ class WebSocket
 	var writeLock:sys.thread.Mutex = new sys.thread.Mutex();
 	var eventLock:sys.thread.Mutex = new sys.thread.Mutex();
 	var closeSent:Bool = false;
+	var readBuffer:Bytes;
+	var readPos:Int = 0;
+	var readLength:Int = 0;
+	#end
+
+	public static function prewarm(url:String):Void
+	{
+		#if (!js && target.threaded)
+		var host:String = try WebSocketUrl.parse(url).host catch (e:Dynamic) null;
+		if (host == null) return;
+		sys.thread.Thread.create(function()
+		{
+			try
+			{
+				resolve(host);
+			}
+			catch (e:Dynamic) {}
+		});
+		#end
+	}
+
+	public static function clearDnsCache():Void
+	{
+		#if (!js && target.threaded)
+		dnsLock.acquire();
+		dnsCache.clear();
+		dnsLock.release();
+		#end
+	}
+
+	#if (!js && target.threaded)
+	static function resolve(name:String):sys.net.Host
+	{
+		var now:Float = haxe.Timer.stamp();
+		dnsLock.acquire();
+		var cached = dnsCache.get(name);
+		dnsLock.release();
+		if (cached != null && now - cached.time < dnsCacheSeconds) return cached.host;
+		var host:sys.net.Host = new sys.net.Host(name);
+		dnsLock.acquire();
+		dnsCache.set(name, {host: host, time: now});
+		dnsLock.release();
+		return host;
+	}
+
+	static function forget(name:String):Void
+	{
+		dnsLock.acquire();
+		dnsCache.remove(name);
+		dnsLock.release();
+	}
 	#end
 
 	public function new(url:String, ?protocols:Array<String>, ?headers:Map<String, String>)
@@ -205,8 +263,6 @@ class WebSocket
 
 		push(Opened);
 
-		var input:haxe.io.Input = socket.input;
-		input.bigEndian = true;
 		var fragments:haxe.io.BytesBuffer = null;
 		var fragmentOpcode:Int = 0;
 
@@ -214,8 +270,8 @@ class WebSocket
 		{
 			while (true)
 			{
-				var b0:Int = input.readByte();
-				var b1:Int = input.readByte();
+				var b0:Int = nextByte();
+				var b1:Int = nextByte();
 				var fin:Bool = (b0 & 0x80) != 0;
 				var opcode:Int = b0 & 0x0F;
 				var masked:Bool = (b1 & 0x80) != 0;
@@ -223,18 +279,18 @@ class WebSocket
 
 				if (length == 126)
 				{
-					length = input.readUInt16();
+					length = (nextByte() << 8) | nextByte();
 				}
 				else if (length == 127)
 				{
-					var high:Int = input.readInt32();
-					var low:Int = input.readInt32();
+					var high:Int = (nextByte() << 24) | (nextByte() << 16) | (nextByte() << 8) | nextByte();
+					var low:Int = (nextByte() << 24) | (nextByte() << 16) | (nextByte() << 8) | nextByte();
 					if (high != 0 || low < 0) throw "Frame too large";
 					length = low;
 				}
 
-				var mask:Bytes = masked ? input.read(4) : null;
-				var payload:Bytes = length > 0 ? input.read(length) : Bytes.alloc(0);
+				var mask:Bytes = masked ? readExact(4) : null;
+				var payload:Bytes = readExact(length);
 				if (mask != null)
 					for (i in 0...payload.length)
 						payload.set(i, payload.get(i) ^ mask.get(i & 3));
@@ -289,6 +345,53 @@ class WebSocket
 		}
 	}
 
+	function fill():Void
+	{
+		if (readBuffer == null) readBuffer = Bytes.alloc(readBufferSize < 512 ? 512 : readBufferSize);
+		var current:sys.net.Socket = socket;
+		if (current == null) throw new haxe.io.Eof();
+		var count:Int = current.input.readBytes(readBuffer, 0, readBuffer.length);
+		if (count <= 0) throw new haxe.io.Eof();
+		readPos = 0;
+		readLength = count;
+	}
+
+	inline function nextByte():Int
+	{
+		if (readPos >= readLength) fill();
+		return readBuffer.get(readPos++);
+	}
+
+	function readExact(length:Int):Bytes
+	{
+		var result:Bytes = Bytes.alloc(length);
+		var written:Int = 0;
+		while (written < length)
+		{
+			if (readPos >= readLength) fill();
+			var count:Int = readLength - readPos;
+			if (count > length - written) count = length - written;
+			result.blit(written, readBuffer, readPos, count);
+			readPos += count;
+			written += count;
+		}
+		return result;
+	}
+
+	function readLine():String
+	{
+		var line:haxe.io.BytesBuffer = new haxe.io.BytesBuffer();
+		while (true)
+		{
+			var value:Int = nextByte();
+			if (value == 10) break;
+			if (line.length > 16384) throw "Header line too long";
+			line.addByte(value);
+		}
+		var text:String = line.getBytes().toString();
+		return StringTools.endsWith(text, "\r") ? text.substr(0, text.length - 1) : text;
+	}
+
 	function deliver(opcode:Int, payload:Bytes):Void
 	{
 		if (opcode == 0x1) push(Text(payload.toString()));
@@ -314,7 +417,17 @@ class WebSocket
 		#end
 
 		socket.setTimeout(connectTimeout);
-		socket.connect(new sys.net.Host(parsed.host), parsed.port);
+		readPos = 0;
+		readLength = 0;
+		try
+		{
+			socket.connect(resolve(parsed.host), parsed.port);
+		}
+		catch (e:Dynamic)
+		{
+			forget(parsed.host);
+			throw e;
+		}
 		socket.setFastSend(true);
 
 		var keyBytes:Bytes = Bytes.alloc(16);
@@ -337,13 +450,13 @@ class WebSocket
 		socket.output.writeString(request.toString());
 		socket.output.flush();
 
-		var status:String = socket.input.readLine();
+		var status:String = readLine();
 		if (status.indexOf(" 101") < 0) throw "Handshake failed: " + status;
 
 		var accept:String = null;
 		while (true)
 		{
-			var line:String = socket.input.readLine();
+			var line:String = readLine();
 			if (line.length == 0) break;
 			var colon:Int = line.indexOf(":");
 			if (colon > 0 && StringTools.trim(line.substr(0, colon)).toLowerCase() == "sec-websocket-accept") accept = StringTools.trim(line.substr(colon + 1));
@@ -360,37 +473,54 @@ class WebSocket
 		if (socket == null || (!force && state != OPEN)) return false;
 
 		var length:Int = payload.length;
-		var header:haxe.io.BytesBuffer = new haxe.io.BytesBuffer();
-		header.addByte(0x80 | opcode);
-
-		if (length < 126) header.addByte(0x80 | length);
+		var headerLength:Int = length < 126 ? 2 : (length < 65536 ? 4 : 10);
+		var frame:Bytes = Bytes.alloc(headerLength + 4 + length);
+		frame.set(0, 0x80 | opcode);
+		if (length < 126) frame.set(1, 0x80 | length);
 		else if (length < 65536)
 		{
-			header.addByte(0x80 | 126);
-			header.addByte((length >> 8) & 0xFF);
-			header.addByte(length & 0xFF);
+			frame.set(1, 0x80 | 126);
+			frame.set(2, (length >> 8) & 0xFF);
+			frame.set(3, length & 0xFF);
 		}
 		else
 		{
-			header.addByte(0x80 | 127);
-			for (i in 0...4)
-				header.addByte(0);
-			header.addByte((length >>> 24) & 0xFF);
-			header.addByte((length >> 16) & 0xFF);
-			header.addByte((length >> 8) & 0xFF);
-			header.addByte(length & 0xFF);
+			frame.set(1, 0x80 | 127);
+			frame.set(6, (length >>> 24) & 0xFF);
+			frame.set(7, (length >> 16) & 0xFF);
+			frame.set(8, (length >> 8) & 0xFF);
+			frame.set(9, length & 0xFF);
 		}
-
-		var mask:Array<Int> = [for (i in 0...4) Std.random(256)];
-		for (value in mask)
-			header.addByte(value);
-
-		var masked:Bytes = Bytes.alloc(length);
-		for (i in 0...length)
-			masked.set(i, payload.get(i) ^ mask[i & 3]);
-		header.add(masked);
-
-		var frame:Bytes = header.getBytes();
+		var m0:Int = Std.random(256);
+		var m1:Int = Std.random(256);
+		var m2:Int = Std.random(256);
+		var m3:Int = Std.random(256);
+		frame.set(headerLength, m0);
+		frame.set(headerLength + 1, m1);
+		frame.set(headerLength + 2, m2);
+		frame.set(headerLength + 3, m3);
+		var start:Int = headerLength + 4;
+		var i:Int = 0;
+		while (i + 3 < length)
+		{
+			frame.set(start + i, payload.get(i) ^ m0);
+			frame.set(start + i + 1, payload.get(i + 1) ^ m1);
+			frame.set(start + i + 2, payload.get(i + 2) ^ m2);
+			frame.set(start + i + 3, payload.get(i + 3) ^ m3);
+			i += 4;
+		}
+		while (i < length)
+		{
+			var key:Int = switch (i & 3)
+			{
+				case 0: m0;
+				case 1: m1;
+				case 2: m2;
+				default: m3;
+			};
+			frame.set(start + i, payload.get(i) ^ key);
+			i++;
+		}
 		writeLock.acquire();
 		try
 		{
