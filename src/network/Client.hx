@@ -43,6 +43,11 @@ class Client implements Messenger
 	public var clockSamples:Int = 8;
 
 	public var autoReconnect:Bool = false;
+	public var queueWhileOffline:Bool = true;
+	public var maxQueued:Int = 64;
+	public var firstReconnectDelay:Float = 0.25;
+	public var reconnectJitter:Float = 0.2;
+	public var batching(default, null):Bool = false;
 	public var reconnectDelay:Float = 1;
 	public var maxReconnectDelay:Float = 30;
 	public var maxReconnectAttempts:Int = 0;
@@ -98,6 +103,7 @@ class Client implements Messenger
 	var currentDelay:Float = 0;
 	var attempts:Int = 0;
 	var samples:Array<ClockSample> = [];
+	var outbox:Array<{message:Dynamic, request:Bool}> = [];
 
 	public function new() {}
 
@@ -111,6 +117,7 @@ class Client implements Messenger
 		currentDelay = reconnectDelay;
 		attempts = 0;
 		reconnectAt = -1;
+		WebSocket.prewarm(url);
 		open();
 	}
 
@@ -119,6 +126,7 @@ class Client implements Messenger
 		wantConnected = false;
 		reconnectAt = -1;
 		queued = false;
+		dropOutbox();
 		if (socket != null && socket.state == OPEN) raw({t: "bye"});
 		session = "";
 		if (socket != null) socket.close(1000, reason);
@@ -135,6 +143,55 @@ class Client implements Messenger
 	{
 		wantConnected = false;
 		reconnectAt = -1;
+		dropOutbox();
+	}
+
+	public var queuedMessages(get, never):Int;
+
+	inline function get_queuedMessages():Int
+	{
+		return outbox.length;
+	}
+
+	public function pingNow():Void
+	{
+		if (!connected) return;
+		lastPing = haxe.Timer.stamp();
+		raw({t: "ping", time: lastPing * 1000, rtt: Math.round(latency)});
+	}
+
+	function canQueue(message:Dynamic):Bool
+	{
+		if (!queueWhileOffline || !wantConnected || id >= 0 && socket != null && socket.state == OPEN) return false;
+		var type:String = message.t;
+		return type != "hello" && type != "ping" && type != "bye";
+	}
+
+	function flushOutbox(resumed:Bool):Void
+	{
+		if (outbox.length == 0) return;
+		var pending = outbox;
+		outbox = [];
+		for (entry in pending)
+		{
+			if (!resumed && !entry.request) continue;
+			if (socket != null) socket.send(Json.stringify(entry.message));
+		}
+	}
+
+	function dropOutbox():Void
+	{
+		var pending = outbox;
+		outbox = [];
+		for (entry in pending)
+		{
+			if (!entry.request) continue;
+			var requestId:Null<Int> = entry.message.r;
+			if (requestId == null || !requests.exists(requestId)) continue;
+			var request:PendingRequest = requests.get(requestId);
+			requests.remove(requestId);
+			if (request.callback != null) request.callback(null, {code: "disconnected", message: "Not connected"});
+		}
 	}
 
 	public function update():Void
@@ -545,6 +602,12 @@ class Client implements Messenger
 
 	public function raw(message:Dynamic):Bool
 	{
+		if (canQueue(message) && (socket == null || socket.state != OPEN || id < 0))
+		{
+			if (outbox.length >= maxQueued) return false;
+			outbox.push({message: message, request: message.r != null});
+			return true;
+		}
 		if (socket == null || socket.state != OPEN) return false;
 		return socket.send(Json.stringify(message));
 	}
@@ -553,12 +616,13 @@ class Client implements Messenger
 	{
 		var requestId:Int = nextRequest++;
 		message.r = requestId;
+		requests.set(requestId, {callback: callback, sent: haxe.Timer.stamp()});
 		if (!raw(message))
 		{
+			requests.remove(requestId);
 			if (callback != null) callback(null, {code: "not_connected", message: "Not connected"});
 			return false;
 		}
-		requests.set(requestId, {callback: callback, sent: haxe.Timer.stamp()});
 		return true;
 	}
 
@@ -584,7 +648,7 @@ class Client implements Messenger
 		socket = new WebSocket(url);
 		socket.onOpen = function()
 		{
-			var message:Dynamic = {t: "hello", name: name, data: data, version: VERSION};
+			var message:Dynamic = {t: "hello", name: name, data: data, version: VERSION, features: ["batch"]};
 			if (session.length > 0) message.session = session;
 			if (game != null) message.game = game;
 			if (protocol != null) message.protocol = protocol;
@@ -608,20 +672,24 @@ class Client implements Messenger
 		for (pending in requests)
 			if (pending.callback != null) pending.callback(null, {code: "disconnected", message: "Connection closed"});
 		requests.clear();
+		outbox = [for (entry in outbox) if (!entry.request) entry];
 		var fatal:Bool = code == 4000 || code == 4001 || code == 4003;
 		if (fatal || !autoReconnect || !wantConnected) room = null;
 		if (wasConnected && onDisconnect != null) onDisconnect(code, reason);
 		if (wantConnected && autoReconnect && !fatal && (maxReconnectAttempts <= 0 || attempts < maxReconnectAttempts))
 		{
 			attempts++;
-			reconnectAt = haxe.Timer.stamp() + currentDelay;
-			if (onReconnecting != null) onReconnecting(currentDelay, attempts);
-			currentDelay = Math.min(maxReconnectDelay, currentDelay * 2);
+			var delay:Float = attempts == 1 && wasConnected && firstReconnectDelay >= 0 ? firstReconnectDelay : currentDelay;
+			if (reconnectJitter > 0) delay *= 1 + (Math.random() * 2 - 1) * reconnectJitter;
+			reconnectAt = haxe.Timer.stamp() + delay;
+			if (onReconnecting != null) onReconnecting(delay, attempts);
+			if (!(attempts == 1 && wasConnected)) currentDelay = Math.min(maxReconnectDelay, currentDelay * 2);
 		}
 		else
 		{
 			wantConnected = false;
 			room = null;
+			dropOutbox();
 		}
 	}
 
@@ -671,7 +739,18 @@ class Client implements Messenger
 		{
 			return;
 		}
+		if (message != null && message.t == "batch" && Std.isOfType(message.m, Array))
+		{
+			var list:Array<Dynamic> = message.m;
+			for (entry in list)
+				if (entry != null) handleMessage(entry);
+			return;
+		}
+		handleMessage(message);
+	}
 
+	function handleMessage(message:Dynamic):Void
+	{
 		if (onRaw != null) onRaw(message);
 
 		var type:String = message.t;
@@ -696,7 +775,10 @@ class Client implements Messenger
 				attempts = 0;
 				lastPing = 0;
 				lastHeard = haxe.Timer.stamp();
+				var features:Array<Dynamic> = Std.isOfType(message.features, Array) ? message.features : [];
+				batching = features.indexOf("batch") >= 0;
 				if (onConnect != null) onConnect();
+				flushOutbox(resumed);
 			case "pong":
 				var now:Float = haxe.Timer.stamp() * 1000;
 				var rtt:Float = Math.max(0, now - (message.time : Float));
