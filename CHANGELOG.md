@@ -1,6 +1,16 @@
 Changelog
 =========
 
+1.7.0
+-----
+
+- Faster native sockets: frames and the handshake are read through a 16 KB buffer instead of one system call per byte, and frames are written with one allocation and a 32 bit mask.
+- DNS answers are cached for `WebSocket.dnsCacheSeconds` (300 by default), so reconnects skip the lookup. `Client.connect` resolves the host in the background while the socket opens, and `WebSocket.prewarm(url)` can do it ahead of time. A failed connect forgets the cached address.
+- Message batching: the client asks for it in `hello`, and the server sends everything it produced in the same tick as one `batch` frame. Binary frames and closes flush the batch first, so order is kept. Clients that do not ask get single messages as before.
+- Messages sent while reconnecting are queued (`queueWhileOffline`, up to `maxQueued`) and sent after `welcome`. Room messages are only sent when the session was resumed, and queued requests fail if the client gives up.
+- The first reconnect after a drop happens after `firstReconnectDelay` (0.25 s) instead of the full delay, and every delay gets `reconnectJitter` so players do not all reconnect at once.
+- `Client.pingNow()`, `Client.batching` and `Client.queuedMessages`.
+
 1.6.0
 -----
 

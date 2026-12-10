@@ -13,7 +13,8 @@ Online multiplayer for Haxe games. The client is written in Haxe and runs on hxc
 - Spectators, matchmaking queue, shared pings and chat history
 - LAN server discovery over UDP
 - Server plugins with hooks for game rules
-- Auto reconnect, request timeouts, rate limiting and heartbeats
+- Auto reconnect with a fast first retry and jitter, a queue for messages sent while reconnecting, request timeouts, rate limiting and heartbeats
+- Buffered native sockets, cached DNS and batched server messages for lower latency
 - `SyncState` for per player values with delta updates and interpolation, `Rpc` for calls between players
 
 ## Install
