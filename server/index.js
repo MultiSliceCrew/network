@@ -2,6 +2,7 @@
 'use strict';
 
 const { createServer } = require('./src/server');
+const { Community } = require('./src/community');
 
 function parseArgs(argv) {
 	const options = {};
@@ -39,6 +40,15 @@ const options = {
 };
 
 const server = createServer(options);
+
+if ((args.community || env.NETWORK_COMMUNITY || 'true') !== 'false') {
+	const dataFile = options.dataFile;
+	server.use(new Community({
+		file: args['community-data'] || env.NETWORK_COMMUNITY_DATA || (dataFile ? dataFile.replace(/\.json$/i, '') + '.community.json' : null),
+		discordClientId: args['discord-client-id'] || env.NETWORK_DISCORD_CLIENT_ID || ''
+	}));
+}
+
 server.listen();
 
 function shutdown() {
