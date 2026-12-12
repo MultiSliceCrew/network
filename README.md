@@ -64,8 +64,28 @@ node index.js --port 7777 --data data/scores.json --motd "Welcome!"
 | `--discovery-request` | `NETWORK_DISCOVERY_REQUEST` | `NETWORK_DISCOVER` |
 | `--discovery-tag` | `NETWORK_DISCOVERY_TAG` | `network` |
 | `--quiet` | | logs on |
+| `--community` | `NETWORK_COMMUNITY` | `true` |
+| `--community-data` | `NETWORK_COMMUNITY_DATA` | next to `--data`, or no persistence |
+| `--discord-client-id` | `NETWORK_DISCORD_CLIENT_ID` | any Discord app |
 
 HTTP endpoints: `GET /health`, `GET /rooms`, `GET /scores/<board>?limit=10`, `POST /scores/<board>` with `{"name", "score", "data"}`.
+
+### Community
+
+The community endpoints count who is on a website or game and keep friend lists, with players logged in through Discord. The page logs in with Discord's OAuth (`identify` scope) and sends the token once to `POST /community/login`; the server checks it with Discord, makes sure it belongs to `--discord-client-id`, and answers with its own session. Discord tokens are never stored.
+
+| Route | Body | Needs session |
+|---|---|---|
+| `GET /community/stats` | | no |
+| `POST /community/ping` | `{"visitor"}` (8 to 64 letters, digits, `-` or `_`) | optional |
+| `POST /community/login` | `{"token"}` | no |
+| `POST /community/logout` | | yes |
+| `GET /community/me` | | yes |
+| `GET /community/friends` | | yes |
+| `POST /community/friends/request` | `{"username"}` or `{"code"}` | yes |
+| `POST /community/friends/accept`, `decline`, `cancel`, `remove` | `{"id"}` | yes |
+
+Send the session as `Authorization: Bearer <session>`. Visitors count as online for 75 seconds after their last ping, so ping every 30 seconds. Every player gets a friend code like `MS-4F2K-9QX7`, and a request to someone who already sent you one accepts it.
 
 Put it behind a reverse proxy with TLS (nginx, Caddy, Cloudflare) to use `wss://`.
 

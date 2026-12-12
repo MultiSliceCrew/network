@@ -1,6 +1,12 @@
 Changelog
 =========
 
+Server 1.5.0
+------------
+
+- Community endpoints under `/community`: active visitor and logged in counts, Discord login checked on the server, friend codes, friend requests by Discord username or code, accept, decline, cancel and remove, and who of your friends is online. Saved next to `--data` or in `--community-data`. Turn them off with `--community false`.
+- CORS answers allow the `Authorization` header.
+
 1.7.0
 -----
 
