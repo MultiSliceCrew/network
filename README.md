@@ -84,8 +84,20 @@ The community endpoints count who is on a website or game and keep friend lists,
 | `GET /community/friends` | | yes |
 | `POST /community/friends/request` | `{"username"}` or `{"code"}` | yes |
 | `POST /community/friends/accept`, `decline`, `cancel`, `remove` | `{"id"}` | yes |
+| `POST /community/presence` | `{"state", "detail", "song", "room"}` | yes |
+| `POST /community/profile` | `{"bio", "appearOffline", "publicProfile"}` | yes |
+| `POST /community/play` | `{"song", "difficulty", "score", "accuracy", "seconds", "cleared", "fullCombo"}` | yes |
+| `GET /community/profile/<id, username or code>` | | optional |
+| `GET /community/events?since=<seq>` | | yes |
+| `GET /community/events/stream?token=<session>` | | in the address |
 
 Send the session as `Authorization: Bearer <session>`. Visitors count as online for 75 seconds after their last ping, so ping every 30 seconds. Every player gets a friend code like `MS-4F2K-9QX7`, and a request to someone who already sent you one accepts it.
+
+**Presence.** `state` is `online`, `menus`, `playing`, `editing`, `site` or `away`; `room` is a room code friends can join. Only friends see it. Players who choose `appearOffline` show as offline to everyone else.
+
+**Live notices.** Each player has a feed of the last 100 events: `friendOnline`, `friendOffline`, `presence`, `friendRequest`, `friendAccepted`, `friendRemoved` and `friendBest`. Websites read it as Server-Sent Events from `events/stream` (it also sends `stats` every 25 seconds); games poll `events?since=` or get it over their WebSocket: a `hello` with `"community": "<session>"` links the connection to the account, then events arrive as `{"t": "community", "events": [...]}` and `{"t": "presence", ...}` sets the status.
+
+**Profiles and stats.** `play` records a finished song: plays, clears, full combos, time played, the best score on each song and the last 10 plays. Cleared songs also go to the `song:difficulty` leaderboard (for example `bopeebo:hard`) under the player's Discord name, with their id in `data.user`. Profiles show the stats unless the player turned `publicProfile` off; friends always see them. `GET /boards` lists every leaderboard with its size and leader (`?search=`), and `GET /scores/<board>` takes `offset`, `limit` and `player` (which adds `playerRank`).
 
 Put it behind a reverse proxy with TLS (nginx, Caddy, Cloudflare) to use `wss://`.
 
@@ -176,6 +188,11 @@ client.onPeerAway = function(player) showToast(player.name + " lost connection")
 
 client.spectateRoom("ABC123");
 client.findMatch({song: "bopeebo"}, 2);
+
+client.findMatch({mode: "duel"}, 2, null, {rating: 1200, minSize: 2, readyCheck: true});
+client.onQueueUpdate = status -> trace('${status.waiting} waiting, about ${status.estimate} ms');
+client.onMatchFound = offer -> client.acceptMatch();
+client.onMatchCancelled = (reason, requeued) -> trace(reason);
 client.onMatched = function(room) startVersus(room);
 
 var discovery = new network.Discovery(7778);
@@ -203,6 +220,34 @@ socket.connect();
 ```
 
 On native targets `wss://` uses `sys.ssl.Socket`. Set `WebSocket.verifyCertificates = false` only for testing with self signed certificates.
+
+## Matchmaking
+
+`findMatch(meta, size, callback, options)` puts the player in a queue with others who asked for the same `meta` and `size`. Without options the first `size` players are matched in order, as before.
+
+- `rating`: players are matched with others within `ratingRange` (100) of their rating, and the range grows by `ratingGrowth` (25) every second they wait.
+- `minSize`: after `matchFillMs` (30 seconds) a match can start with fewer players, down to `minSize`.
+- `readyCheck`: everyone gets `onMatchFound` and has `readyCheckMs` (15 seconds) to `acceptMatch()`. If someone declines or runs out of time they leave the queue and the others go back to the front of it.
+
+`queued` updates (`onQueueUpdate`) carry the position, how many are waiting and an `estimate` in milliseconds from the last 20 matches (`-1` until there is one). The server options are also `--rating-range`, `--rating-growth`, `--match-fill` and `--ready-check`.
+
+## Community in the game
+
+`Community` uses the same community as the website from Haxe.
+
+```haxe
+var community = new Community("wss://play.example.com/");
+community.resume(savedSession);
+community.onFriendOnline = friend -> showToast(friend.globalName + " is online");
+community.onFriendRequest = from -> showToast(from.username + " wants to be friends");
+community.attachClient(client);
+
+community.setPresence("playing", "Week 1", "Bopeebo");
+community.reportPlay("Bopeebo", "Hard", score, accuracy, seconds, true, fullCombo, (result, error) -> if (result.best) showToast("New best!"));
+community.profile("alice", (profile, stats, relation, error) -> {});
+```
+
+Log in with `login(discordToken)` and keep `session` to `resume` later. `friends`, `incoming`, `outgoing` and `onlineFriends()` are kept up to date from the notices; `addFriend` takes a Discord username or a friend code. With `attachClient`, notices arrive at once over the game connection (attach before `connect`); otherwise they are polled every `pollInterval` seconds. Presence is sent again every `presenceInterval` seconds. Call `update()` every frame.
 
 ## Protocol
 

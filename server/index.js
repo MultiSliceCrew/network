@@ -36,6 +36,10 @@ const options = {
 	discoveryPort: Number(args.discovery || env.NETWORK_DISCOVERY_PORT || 0),
 	discoveryRequest: args['discovery-request'] || env.NETWORK_DISCOVERY_REQUEST || 'NETWORK_DISCOVER',
 	discoveryTag: args['discovery-tag'] || env.NETWORK_DISCOVERY_TAG || 'network',
+	ratingRange: Number(args['rating-range'] || env.NETWORK_RATING_RANGE || 100),
+	ratingGrowth: Number(args['rating-growth'] || env.NETWORK_RATING_GROWTH || 25),
+	matchFillMs: Number(args['match-fill'] || env.NETWORK_MATCH_FILL_MS || 30000),
+	readyCheckMs: Number(args['ready-check'] || env.NETWORK_READY_CHECK_MS || 15000),
 	log: args.quiet !== 'true'
 };
 

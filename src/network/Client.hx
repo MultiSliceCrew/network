@@ -21,6 +21,14 @@ class Client implements Messenger
 	public var session:String = "";
 	public var resumed(default, null):Bool = false;
 	public var queued(default, null):Bool = false;
+	public var queueStatus(default, null):Null<QueueStatus> = null;
+	public var matchOffer(default, null):Null<MatchOffer> = null;
+
+	/**
+		A community session from `Community.login`. Sent with `hello`, so the server links this
+		connection to the player's account and sends friend events over it.
+	**/
+	public var communitySession:String = "";
 
 	public var game:Null<String>;
 	public var protocol:Null<Dynamic>;
@@ -75,7 +83,12 @@ class Client implements Messenger
 	public var onStop:Dynamic->Void;
 	public var onKicked:String->Void;
 	public var onQueued:Int->Int->Void;
+	public var onQueueUpdate:QueueStatus->Void;
+	public var onMatchFound:MatchOffer->Void;
+	public var onMatchReady:MatchOffer->Void;
+	public var onMatchCancelled:String->Bool->Void;
 	public var onMatched:Room->Void;
+	public var onCommunityEvents:Array<Dynamic>->Void;
 	public var onMessage:String->Int->Dynamic->Void;
 	public var onBinary:Int->Bytes->Void;
 	public var onRaw:Dynamic->Void;
@@ -359,9 +372,16 @@ class Client implements Messenger
 		request({t: "quick", meta: meta != null ? meta : {}, maxPlayers: maxPlayers}, joinCallback(callback));
 	}
 
-	public function findMatch(?meta:Dynamic, size:Int = 2, ?callback:Int->NetworkError->Void):Void
+	public function findMatch(?meta:Dynamic, size:Int = 2, ?callback:Int->NetworkError->Void, ?options:MatchOptions):Void
 	{
-		request({t: "queue", meta: meta != null ? meta : {}, size: size}, function(message, error)
+		var message:Dynamic = {t: "queue", meta: meta != null ? meta : {}, size: size};
+		if (options != null)
+		{
+			if (options.rating != null) message.rating = options.rating;
+			if (options.minSize != null) message.minSize = options.minSize;
+			if (options.readyCheck == true) message.readyCheck = true;
+		}
+		request(message, function(message, error)
 		{
 			if (callback != null) callback(message != null ? message.position : -1, error);
 		});
@@ -369,9 +389,41 @@ class Client implements Messenger
 
 	public function cancelMatch():Void
 	{
-		if (!queued) return;
+		if (!queued && matchOffer == null) return;
 		queued = false;
+		matchOffer = null;
+		queueStatus = null;
 		raw({t: "unqueue"});
+	}
+
+	/**
+		Accepts the match from `onMatchFound` when the queue uses a ready check.
+	**/
+	public function acceptMatch():Bool
+	{
+		if (matchOffer == null) return false;
+		return raw({t: "matchReady", id: matchOffer.id, ready: true});
+	}
+
+	public function declineMatch():Bool
+	{
+		if (matchOffer == null) return false;
+		var id:String = matchOffer.id;
+		matchOffer = null;
+		return raw({t: "matchReady", id: id, ready: false});
+	}
+
+	/**
+		Shows friends what the player is doing, like "playing" a song. Needs `communitySession`.
+		`room` is a room code friends can join.
+	**/
+	public function setPresence(state:String, ?detail:String, ?song:String, ?room:String, ?callback:Dynamic->NetworkError->Void):Bool
+	{
+		var message:Dynamic = {t: "presence", state: state};
+		if (detail != null) message.detail = detail;
+		if (song != null) message.song = song;
+		if (room != null) message.room = room;
+		return request(message, callback != null ? function(reply, error) callback(reply != null ? reply.status : null, error) : null);
 	}
 
 	public function leaveRoom():Void
@@ -650,6 +702,7 @@ class Client implements Messenger
 		{
 			var message:Dynamic = {t: "hello", name: name, data: data, version: VERSION, features: ["batch"]};
 			if (session.length > 0) message.session = session;
+			if (communitySession.length > 0) message.community = communitySession;
 			if (game != null) message.game = game;
 			if (protocol != null) message.protocol = protocol;
 			for (field in Reflect.fields(hello))
@@ -788,13 +841,40 @@ class Client implements Messenger
 			case "joined":
 				if (onJoin != null) onJoin(enterRoom(message));
 				else enterRoom(message);
+			case "matchFound":
+				queued = false;
+				matchOffer = {id: message.id, players: message.players, timeout: message.timeout, ready: 0};
+				if (onMatchFound != null) onMatchFound(matchOffer);
+			case "matchReady":
+				if (matchOffer != null && matchOffer.id == message.id)
+				{
+					matchOffer.ready = message.ready;
+					if (onMatchReady != null) onMatchReady(matchOffer);
+				}
+			case "matchCancelled":
+				matchOffer = null;
+				if (message.requeued != true) queueStatus = null;
+				if (onMatchCancelled != null) onMatchCancelled(message.reason, message.requeued == true);
+			case "community":
+				var events:Array<Dynamic> = Std.isOfType(message.events, Array) ? message.events : [];
+				if (onCommunityEvents != null && events.length > 0) onCommunityEvents(events);
 			case "matched":
+				matchOffer = null;
+				queueStatus = null;
 				var matchedRoom:Room = enterRoom(message);
 				if (onMatched != null) onMatched(matchedRoom);
 				if (onJoin != null) onJoin(matchedRoom);
 			case "queued":
 				queued = true;
+				queueStatus = {
+					position: message.position,
+					size: message.size,
+					minSize: message.minSize != null ? message.minSize : message.size,
+					waiting: message.waiting != null ? message.waiting : message.position,
+					estimate: message.estimate != null ? message.estimate : -1
+				};
 				if (onQueued != null) onQueued(message.position, message.size);
+				if (onQueueUpdate != null) onQueueUpdate(queueStatus);
 			case "unqueued":
 				queued = false;
 			case "left":

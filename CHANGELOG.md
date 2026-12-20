@@ -1,6 +1,17 @@
 Changelog
 =========
 
+1.8.0 and Server 1.6.0
+----------------------
+
+- `Community`: the website's community in Haxe. Discord login and saved sessions, friends, requests, presence, profiles, play stats and live notices (`onFriendOnline`, `onFriendOffline`, `onPresence`, `onFriendRequest`, `onFriendAccepted`, `onFriendRemoved`, `onFriendBest`), polled or sent over the game connection with `attachClient`.
+- Server presence: `POST /community/presence` and the `presence` message, shown only to friends, with an `appearOffline` setting.
+- Server live notices: a feed per player with `GET /community/events?since=`, Server-Sent Events at `/community/events/stream`, and `community` messages for game connections that send their session in `hello`.
+- Profiles and stats: `POST /community/play` keeps plays, clears, full combos, time played, best scores and recent plays, and submits cleared songs to the `song:difficulty` leaderboard. `GET /community/profile/<key>` shows them, with `publicProfile` and a bio set through `POST /community/profile`.
+- Matchmaking: `rating` with a range that grows while waiting, `minSize` to start with fewer players after `matchFillMs`, a `readyCheck` with `matchFound`, `matchReady` and `matchCancelled`, and a wait `estimate`. `Client.findMatch` takes `MatchOptions`, with `onQueueUpdate`, `onMatchFound`, `onMatchReady`, `onMatchCancelled`, `acceptMatch()` and `declineMatch()`.
+- `GET /boards` lists the leaderboards and `GET /scores/<board>` takes `offset`, `player` and returns `total` and ranks.
+- `Http.request` takes headers. The server decodes the address, so `scores/bopeebo%3Ahard` works.
+
 Server 1.5.0
 ------------
 

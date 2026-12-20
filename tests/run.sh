@@ -15,3 +15,20 @@ for MAIN in TestClient TestAdvanced TestExtras TestSocial; do
   haxe -cp src -cp tests -main $MAIN -js bin/$MAIN.js
   node bin/$MAIN.js
 done
+export COMMUNITY_PORT="$((NETWORK_PORT + 20))"
+for TARGET in interp js; do
+  node tests/community-server.js "$COMMUNITY_PORT" &
+  COMMUNITY=$!
+  for i in $(seq 1 50); do
+    if node -e "fetch('http://127.0.0.1:$COMMUNITY_PORT/health').then(()=>process.exit(0)).catch(()=>process.exit(1))"; then break; fi
+    sleep 0.1
+  done
+  if [ "$TARGET" = interp ]; then
+    haxe -cp src -cp tests -main TestCommunity --interp
+  else
+    haxe -cp src -cp tests -main TestCommunity -js bin/TestCommunity.js
+    node bin/TestCommunity.js
+  fi
+  kill $COMMUNITY 2>/dev/null || true
+  wait $COMMUNITY 2>/dev/null || true
+done

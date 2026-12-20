@@ -78,6 +78,25 @@ class Leaderboards {
 		return (this.boards.get(board) || []).slice(0, limit);
 	}
 
+	list(limit = 200, search = '') {
+		const query = String(search || '').toLowerCase();
+		const result = [];
+		for (const [name, entries] of this.boards) {
+			if (entries.length === 0 || (query && !name.toLowerCase().includes(query))) continue;
+			const top = entries[0];
+			result.push({ board: name, entries: entries.length, top: { name: top.name, score: top.score, time: top.time }, updated: entries.reduce((latest, entry) => Math.max(latest, entry.time || 0), 0) });
+		}
+		result.sort((a, b) => b.entries - a.entries || b.updated - a.updated || a.board.localeCompare(b.board));
+		return result.slice(0, limit);
+	}
+
+	page(board, offset = 0, limit = 50) {
+		if (!Leaderboards.validBoard(board)) return { total: 0, scores: [] };
+		const entries = this.boards.get(board) || [];
+		const start = Math.max(0, Math.min(entries.length, offset));
+		return { total: entries.length, scores: entries.slice(start, start + limit).map((entry, index) => Object.assign({ rank: start + index + 1 }, entry)) };
+	}
+
 	rank(board, name) {
 		const entries = this.boards.get(board) || [];
 		const index = entries.findIndex((entry) => entry.name === name);

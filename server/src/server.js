@@ -6,7 +6,7 @@ const dgram = require('node:dgram');
 const { handleUpgrade } = require('./websocket');
 const { Leaderboards } = require('./leaderboards');
 
-const VERSION = '1.7.0';
+const VERSION = '1.8.0';
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const DEFAULTS = {
@@ -41,6 +41,11 @@ const DEFAULTS = {
 	maxCountdown: 30,
 	discoveryRequest: 'NETWORK_DISCOVER',
 	discoveryTag: 'network',
+	ratingRange: 100,
+	ratingGrowth: 25,
+	matchFillMs: 30000,
+	readyCheckMs: 15000,
+	matchTickMs: 1000,
 	log: true
 };
 
@@ -218,6 +223,9 @@ class NetworkServer {
 		this.plugins = [];
 		this.sessions = new Map();
 		this.queues = new Map();
+		this.pendingMatches = new Map();
+		this.queueWaits = new Map();
+		this.matchTimer = null;
 		this.discovery = null;
 		this.pingTimer = null;
 		this.leaderboards = new Leaderboards(this.options.dataFile);
@@ -321,6 +329,10 @@ class NetworkServer {
 	close() {
 		clearInterval(this.heartbeat);
 		clearInterval(this.pingTimer);
+		clearInterval(this.matchTimer);
+		this.matchTimer = null;
+		for (const offer of this.pendingMatches.values()) clearTimeout(offer.timer);
+		this.pendingMatches.clear();
 		if (this.discovery) {
 			try {
 				this.discovery.close();
@@ -517,36 +529,170 @@ class NetworkServer {
 		return list;
 	}
 
-	queueKey(meta, size) {
+	queueKey(meta, size, minSize, readyCheck) {
 		const keys = Object.keys(meta).sort();
-		return size + '|' + JSON.stringify(keys.map((key) => [key, meta[key]]));
+		return size + '|' + minSize + '|' + (readyCheck ? 1 : 0) + '|' + JSON.stringify(keys.map((key) => [key, meta[key]]));
 	}
 
-	joinQueue(client, meta, size, request) {
+	joinQueue(client, meta, size, request, options = {}) {
 		this.leaveQueue(client);
 		this.leaveRoom(client, 'queued');
-		const key = this.queueKey(meta, size);
+		const minSize = Math.max(2, Math.min(size, Math.floor(Number(options.minSize) || size)));
+		const readyCheck = options.readyCheck === true;
+		const key = this.queueKey(meta, size, minSize, readyCheck);
 		let queue = this.queues.get(key);
-		if (!queue) this.queues.set(key, queue = { meta, size, clients: [] });
-		queue.clients.push(client);
+		if (!queue) {
+			let waits = this.queueWaits.get(key);
+			if (!waits) {
+				if (this.queueWaits.size > 500) this.queueWaits.clear();
+				this.queueWaits.set(key, waits = []);
+			}
+			this.queues.set(key, queue = { key, meta, size, minSize, readyCheck, clients: [], waits });
+		}
+		const rating = Number.isFinite(Number(options.rating)) && options.rating !== null && options.rating !== undefined ? Number(options.rating) : null;
+		client.queueInfo = { rating, since: options.since || Date.now() };
+		if (options.front) queue.clients.unshift(client);
+		else queue.clients.push(client);
 		client.queue = key;
-		client.send({ t: 'queued', r: request, position: queue.clients.length, size });
-		if (queue.clients.length < size) {
-			for (const other of queue.clients) if (other !== client) other.send({ t: 'queued', position: queue.clients.indexOf(other) + 1, size, waiting: queue.clients.length });
-			return;
+		client.send({ t: 'queued', r: request, position: queue.clients.indexOf(client) + 1, size, minSize, waiting: queue.clients.length, estimate: this.queueEstimate(queue) });
+		this.matchQueue(queue);
+		if (this.queues.has(key)) this.announceQueue(queue, client);
+		this.startMatchTimer();
+	}
+
+	queueEstimate(queue) {
+		if (queue.waits.length === 0) return -1;
+		return Math.round(queue.waits.reduce((total, value) => total + value, 0) / queue.waits.length);
+	}
+
+	announceQueue(queue, except) {
+		const estimate = this.queueEstimate(queue);
+		queue.clients.forEach((other, index) => {
+			if (other !== except) other.send({ t: 'queued', position: index + 1, size: queue.size, minSize: queue.minSize, waiting: queue.clients.length, estimate });
+		});
+	}
+
+	tolerance(client, time) {
+		const info = client.queueInfo;
+		if (!info || info.rating === null) return Infinity;
+		return this.options.ratingRange + this.options.ratingGrowth * Math.max(0, time - info.since) / 1000;
+	}
+
+	compatible(a, b, time) {
+		const ra = a.queueInfo ? a.queueInfo.rating : null;
+		const rb = b.queueInfo ? b.queueInfo.rating : null;
+		if (ra === null || rb === null) return true;
+		return Math.abs(ra - rb) <= Math.max(this.tolerance(a, time), this.tolerance(b, time));
+	}
+
+	matchQueue(queue) {
+		const time = Date.now();
+		let made = true;
+		while (made && queue.clients.length >= queue.minSize) {
+			made = false;
+			for (const first of queue.clients.slice()) {
+				const group = [first];
+				const others = queue.clients.filter((other) => other !== first && this.compatible(first, other, time));
+				const center = first.queueInfo ? first.queueInfo.rating : null;
+				if (center !== null) others.sort((a, b) => Math.abs((a.queueInfo.rating ?? center) - center) - Math.abs((b.queueInfo.rating ?? center) - center));
+				for (const other of others) {
+					if (group.length >= queue.size) break;
+					if (group.every((member) => this.compatible(member, other, time))) group.push(other);
+				}
+				const waited = time - first.queueInfo.since;
+				if (group.length >= queue.size || (group.length >= queue.minSize && waited >= this.options.matchFillMs)) {
+					this.makeMatch(queue, group, time);
+					made = true;
+					break;
+				}
+			}
 		}
-		const group = queue.clients.splice(0, size);
-		if (queue.clients.length === 0) this.queues.delete(key);
-		const room = this.createRoom(group[0], { maxPlayers: size, meta: Object.assign({}, meta), lockOnStart: true });
+		if (queue.clients.length === 0) this.queues.delete(queue.key);
+	}
+
+	makeMatch(queue, group, time) {
 		for (const member of group) {
+			const index = queue.clients.indexOf(member);
+			if (index >= 0) queue.clients.splice(index, 1);
 			member.queue = null;
-			this.joinRoom(member, room);
+			queue.waits.push(time - member.queueInfo.since);
 		}
+		if (queue.waits.length > 20) queue.waits.splice(0, queue.waits.length - 20);
+		if (queue.readyCheck) return this.offerMatch(queue, group);
+		this.finishMatch(queue, group);
+	}
+
+	offerMatch(queue, group) {
+		const id = randomCode(8);
+		const offer = { id, queue, group, ready: new Set(), timer: null };
+		this.pendingMatches.set(id, offer);
+		for (const member of group) {
+			member.pendingMatch = id;
+			member.send({ t: 'matchFound', id, players: group.length, timeout: this.options.readyCheckMs });
+		}
+		offer.timer = setTimeout(() => this.cancelOffer(offer, group.filter((member) => !offer.ready.has(member)), 'timeout'), this.options.readyCheckMs);
+		offer.timer.unref();
+	}
+
+	answerOffer(client, id, ready) {
+		const offer = this.pendingMatches.get(id);
+		if (!offer || !offer.group.includes(client)) return false;
+		if (!ready) {
+			this.cancelOffer(offer, [client], 'declined');
+			return true;
+		}
+		offer.ready.add(client);
+		for (const member of offer.group) member.send({ t: 'matchReady', id, ready: offer.ready.size, players: offer.group.length });
+		if (offer.ready.size === offer.group.length) {
+			clearTimeout(offer.timer);
+			this.pendingMatches.delete(id);
+			for (const member of offer.group) member.pendingMatch = null;
+			this.finishMatch(offer.queue, offer.group);
+		}
+		return true;
+	}
+
+	cancelOffer(offer, dropped, reason) {
+		if (!this.pendingMatches.has(offer.id)) return;
+		clearTimeout(offer.timer);
+		this.pendingMatches.delete(offer.id);
+		for (const member of offer.group) {
+			member.pendingMatch = null;
+			const out = dropped.includes(member);
+			member.send({ t: 'matchCancelled', id: offer.id, reason, requeued: !out });
+			if (!out && this.clients.has(member.id) && member.socket) {
+				const queue = offer.queue;
+				this.joinQueue(member, queue.meta, queue.size, undefined, { minSize: queue.minSize, readyCheck: queue.readyCheck, rating: member.queueInfo.rating, since: member.queueInfo.since, front: true });
+			}
+		}
+	}
+
+	finishMatch(queue, group) {
+		const room = this.createRoom(group[0], { maxPlayers: queue.size, meta: Object.assign({}, queue.meta), lockOnStart: true });
+		for (const member of group) this.joinRoom(member, room);
 		for (const member of group) member.send({ t: 'matched', room: room.full(), you: member.id });
 		this.log(`match ${room.id} made for ${group.length} players`);
 	}
 
+	startMatchTimer() {
+		if (this.matchTimer || this.options.matchTickMs <= 0) return;
+		this.matchTimer = setInterval(() => {
+			if (this.queues.size === 0) {
+				clearInterval(this.matchTimer);
+				this.matchTimer = null;
+				return;
+			}
+			for (const queue of Array.from(this.queues.values())) this.matchQueue(queue);
+		}, this.options.matchTickMs);
+		this.matchTimer.unref();
+	}
+
 	leaveQueue(client) {
+		if (client.pendingMatch) {
+			const offer = this.pendingMatches.get(client.pendingMatch);
+			if (offer) this.cancelOffer(offer, [client], 'left');
+			client.pendingMatch = null;
+		}
 		const key = client.queue;
 		if (!key) return false;
 		client.queue = null;
@@ -555,6 +701,7 @@ class NetworkServer {
 		const index = queue.clients.indexOf(client);
 		if (index >= 0) queue.clients.splice(index, 1);
 		if (queue.clients.length === 0) this.queues.delete(key);
+		else this.announceQueue(queue);
 		return true;
 	}
 
@@ -767,7 +914,13 @@ class NetworkServer {
 
 	async onRequest(request, response) {
 		const url = new URL(request.url, 'http://localhost');
-		const parts = url.pathname.split('/').filter((part) => part.length > 0);
+		const parts = url.pathname.split('/').filter((part) => part.length > 0).map((part) => {
+			try {
+				return decodeURIComponent(part);
+			} catch (e) {
+				return part;
+			}
+		});
 
 		if (request.method === 'OPTIONS') {
 			this.sendJson(response, 204, {});
@@ -781,9 +934,17 @@ class NetworkServer {
 				return;
 			} else if (request.method === 'GET' && parts[0] === 'rooms' && parts.length === 1) {
 				this.sendJson(response, 200, { rooms: this.publicRooms() });
+			} else if (request.method === 'GET' && parts[0] === 'boards' && parts.length === 1) {
+				const limit = Math.max(1, Math.min(500, Number(url.searchParams.get('limit')) || 200));
+				this.sendJson(response, 200, { boards: this.leaderboards.list(limit, url.searchParams.get('search') || '') });
 			} else if (request.method === 'GET' && parts[0] === 'scores' && parts.length === 2) {
 				const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 10));
-				this.sendJson(response, 200, { board: parts[1], scores: this.leaderboards.top(parts[1], limit) });
+				const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+				const page = this.leaderboards.page(parts[1], offset, limit);
+				const player = url.searchParams.get('player');
+				const body = { board: parts[1], total: page.total, offset, scores: page.scores };
+				if (player) body.playerRank = this.leaderboards.rank(parts[1], player);
+				this.sendJson(response, 200, body);
 			} else if (request.method === 'POST' && parts[0] === 'scores' && parts.length === 2) {
 				const body = JSON.parse(await this.readBody(request, 4096));
 				const entry = this.leaderboards.submit(parts[1], body.name, body.score, body.data);
@@ -912,7 +1073,11 @@ class NetworkServer {
 		this.on('queue', function (client, message) {
 			const meta = isPlainObject(message.meta) ? message.meta : {};
 			const size = Math.max(2, Math.min(this.options.maxPlayersPerRoom, Number(message.size) || 2));
-			this.joinQueue(client, meta, size, message.r);
+			this.joinQueue(client, meta, size, message.r, { minSize: message.minSize, rating: message.rating, readyCheck: message.readyCheck === true });
+		});
+
+		this.on('matchReady', function (client, message) {
+			if (!this.answerOffer(client, String(message.id || ''), message.ready !== false)) client.error('no_match', 'That match is gone', message.r);
 		});
 
 		this.on('unqueue', function (client, message) {

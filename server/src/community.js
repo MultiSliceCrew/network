@@ -16,11 +16,36 @@ const DEFAULTS = {
 	maxVisitors: 20000,
 	rateLimit: 2,
 	rateBurst: 30,
+	inboxSize: 100,
+	sweepMs: 10000,
+	keepAliveMs: 25000,
+	maxStreams: 2000,
+	recentPlays: 10,
 	fetch: null
 };
 
+const STATES = new Set(['online', 'menus', 'playing', 'editing', 'site', 'away']);
+
+function cleanLine(value, max) {
+	return typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max) : '';
+}
+
+function cleanRoom(value) {
+	return typeof value === 'string' && /^[A-Za-z0-9]{4,8}$/.test(value) ? value.toUpperCase() : null;
+}
+
+function boardName(song, difficulty) {
+	const part = (value) => String(value || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+	const name = [part(song), part(difficulty)].filter((value) => value.length > 0).join(':');
+	return name.length > 0 ? name.slice(0, 64) : null;
+}
+
 function now() {
 	return Date.now();
+}
+
+function emptyStats() {
+	return { plays: 0, clears: 0, fullCombos: 0, playSeconds: 0, totalScore: 0, best: {}, recent: [] };
 }
 
 function randomToken(bytes = 24) {
@@ -63,6 +88,12 @@ class Community {
 		this.buckets = new Map();
 		this.dirty = false;
 		this.timer = null;
+		this.inboxes = new Map();
+		this.streams = new Map();
+		this.sockets = new Map();
+		this.shownOnline = new Set();
+		this.sweeper = setInterval(() => this.sweep(), this.options.sweepMs);
+		this.sweeper.unref();
 		this.load();
 	}
 
@@ -70,9 +101,66 @@ class Community {
 		this.server = server;
 		const originalClose = server.close.bind(server);
 		server.close = () => {
+			clearInterval(this.sweeper);
+			for (const set of this.streams.values()) for (const stream of set) this.endStream(stream);
+			this.streams.clear();
 			this.save(true);
 			return originalClose();
 		};
+		server.on('presence', (client, message) => {
+			const user = client.communityUser ? this.users.get(client.communityUser) : null;
+			if (!user) return client.error('not_logged_in', 'Log in with Discord first', message.r);
+			client.send({ t: 'presence', r: message.r, status: this.setPresence(user, message) });
+		});
+		server.on('community', (client, message) => {
+			const user = client.communityUser ? this.users.get(client.communityUser) : null;
+			if (!user) return client.error('not_logged_in', 'Log in with Discord first', message.r);
+			client.send({ t: 'community', r: message.r, events: this.eventsSince(user.id, Number(message.since) || 0), seq: this.inbox(user.id).seq });
+		});
+	}
+
+	hello(client, message) {
+		if (typeof message.community === 'string' && message.community.length > 0) client.communityToken = message.community.slice(0, 200);
+		return undefined;
+	}
+
+	welcome(client) {
+		this.bindSocket(client);
+		return undefined;
+	}
+
+	resume(client) {
+		this.bindSocket(client);
+		return undefined;
+	}
+
+	disconnect(client) {
+		const id = client.communityUser;
+		if (!id) return undefined;
+		const set = this.sockets.get(id);
+		if (set) {
+			set.delete(client);
+			if (set.size === 0) this.sockets.delete(id);
+		}
+		return undefined;
+	}
+
+	bindSocket(client) {
+		const token = client.communityToken;
+		if (!token || client.communityUser) return;
+		const session = this.sessions.get(token);
+		const user = session && session.expires > now() ? this.users.get(session.user) : null;
+		if (!user) {
+			client.send({ t: 'community', events: [{ seq: 0, type: 'unbound', at: now(), reason: 'not_logged_in' }] });
+			return;
+		}
+		client.communityUser = user.id;
+		let set = this.sockets.get(user.id);
+		if (!set) this.sockets.set(user.id, set = new Set());
+		set.add(client);
+		if (!user.status || user.status.state === 'site') this.setPresence(user, { state: 'online' }, false);
+		this.touch(user);
+		client.send({ t: 'community', events: [{ seq: this.inbox(user.id).seq, type: 'bound', at: now(), me: this.profile(user, user) }] });
 	}
 
 	load() {
@@ -81,6 +169,8 @@ class Community {
 		try {
 			const data = JSON.parse(fs.readFileSync(file, 'utf8'));
 			for (const user of data.users || []) {
+				user.settings = Object.assign({ appearOffline: false, publicProfile: true }, user.settings || {});
+				user.stats = Object.assign(emptyStats(), user.stats || {});
 				user.friends = new Set(user.friends || []);
 				user.incoming = new Set(user.incoming || []);
 				user.outgoing = new Set(user.outgoing || []);
@@ -187,10 +277,34 @@ class Community {
 
 	async handle(request, response, parts) {
 		if (request.method === 'OPTIONS') return this.send(response, 204, {});
+		if (request.method === 'GET' && parts[0] === 'profile' && parts.length === 2) {
+			this.limit(request);
+			const viewer = this.sessionOf(request, false);
+			return this.send(response, 200, this.publicProfile(parts[1], viewer ? viewer.user : null));
+		}
+		if (request.method === 'GET' && parts[0] === 'events' && parts[1] === 'stream' && parts.length === 2) return this.openStream(request, response);
 		const route = `${request.method} ${parts.join('/')}`;
 		if (route !== 'GET stats') this.limit(request);
 
 		switch (route) {
+			case 'GET events': {
+				const { user } = this.sessionOf(request);
+				this.touch(user);
+				const url = new URL(request.url, 'http://localhost');
+				return this.send(response, 200, { seq: this.inbox(user.id).seq, events: this.eventsSince(user.id, Number(url.searchParams.get('since')) || 0) });
+			}
+			case 'POST presence': {
+				const { user } = this.sessionOf(request);
+				return this.send(response, 200, { status: this.setPresence(user, await this.body(request)) });
+			}
+			case 'POST profile': {
+				const { user } = this.sessionOf(request);
+				return this.send(response, 200, { me: this.updateProfile(user, await this.body(request)) });
+			}
+			case 'POST play': {
+				const { user } = this.sessionOf(request);
+				return this.send(response, 200, this.recordPlay(user, await this.body(request)));
+			}
 			case 'GET stats':
 				return this.send(response, 200, this.stats());
 			case 'POST ping':
@@ -208,7 +322,7 @@ class Community {
 			case 'GET me': {
 				const { user } = this.sessionOf(request);
 				this.touch(user);
-				return this.send(response, 200, { me: this.profile(user, true) });
+				return this.send(response, 200, { me: this.profile(user, user), stats: this.statsOf(user) });
 			}
 			case 'GET friends': {
 				const { user } = this.sessionOf(request);
@@ -253,7 +367,7 @@ class Community {
 		if (!user) {
 			let code = friendCode();
 			while (this.codes.has(code)) code = friendCode();
-			user = { id, code, joined: now(), lastSeen: 0, friends: new Set(), incoming: new Set(), outgoing: new Set() };
+			user = { id, code, joined: now(), lastSeen: 0, bio: '', status: null, settings: { appearOffline: false, publicProfile: true }, stats: emptyStats(), friends: new Set(), incoming: new Set(), outgoing: new Set() };
 			this.users.set(id, user);
 			this.codes.set(code, id);
 		}
@@ -264,11 +378,234 @@ class Community {
 		const token = randomToken();
 		this.sessions.set(token, { token, user: id, expires: now() + this.options.sessionMs });
 		this.scheduleSave();
-		return { session: token, expires: now() + this.options.sessionMs, me: this.profile(user, true) };
+		this.checkOnline(user);
+		return { session: token, expires: now() + this.options.sessionMs, me: this.profile(user, user) };
 	}
 
 	touch(user) {
 		user.lastSeen = now();
+		this.checkOnline(user);
+	}
+
+	visibleOnline(user) {
+		return this.isOnline(user) && !user.settings.appearOffline;
+	}
+
+	checkOnline(user) {
+		const visible = this.visibleOnline(user);
+		const shown = this.shownOnline.has(user.id);
+		if (visible === shown) return;
+		if (visible) this.shownOnline.add(user.id);
+		else this.shownOnline.delete(user.id);
+		if (!visible) user.status = null;
+		this.notifyFriends(user, visible ? 'friendOnline' : 'friendOffline');
+	}
+
+	sweep() {
+		for (const id of this.streams.keys()) {
+			const user = this.users.get(id);
+			if (user) user.lastSeen = now();
+		}
+		for (const id of this.sockets.keys()) {
+			const user = this.users.get(id);
+			if (user) user.lastSeen = now();
+		}
+		for (const id of Array.from(this.shownOnline)) {
+			const user = this.users.get(id);
+			if (!user) this.shownOnline.delete(id);
+			else this.checkOnline(user);
+		}
+		this.prune();
+	}
+
+	inbox(id) {
+		let box = this.inboxes.get(id);
+		if (!box) this.inboxes.set(id, box = { seq: 0, events: [] });
+		return box;
+	}
+
+	eventsSince(id, since) {
+		return this.inbox(id).events.filter((event) => event.seq > since);
+	}
+
+	notify(id, type, data = {}) {
+		const box = this.inbox(id);
+		const event = Object.assign({ seq: ++box.seq, type, at: now() }, data);
+		box.events.push(event);
+		if (box.events.length > this.options.inboxSize) box.events.splice(0, box.events.length - this.options.inboxSize);
+		const streams = this.streams.get(id);
+		if (streams) for (const stream of streams) this.writeStream(stream, event);
+		const sockets = this.sockets.get(id);
+		if (sockets) for (const client of sockets) client.send({ t: 'community', events: [event] });
+		return event;
+	}
+
+	notifyFriends(user, type, data = {}) {
+		for (const id of user.friends) {
+			const friend = this.users.get(id);
+			if (friend) this.notify(id, type, Object.assign({ friend: this.profile(user, friend) }, data));
+		}
+	}
+
+	openStream(request, response) {
+		const url = new URL(request.url, 'http://localhost');
+		const token = url.searchParams.get('token') || '';
+		const session = this.sessions.get(token);
+		const user = session && session.expires > now() ? this.users.get(session.user) : null;
+		if (!user) return this.send(response, 401, { error: 'not_logged_in', message: 'Log in with Discord first' });
+		let total = 0;
+		for (const set of this.streams.values()) total += set.size;
+		if (total >= this.options.maxStreams) return this.send(response, 503, { error: 'busy', message: 'Too many live connections, try again later' });
+		response.writeHead(200, {
+			'Content-Type': 'text/event-stream; charset=utf-8',
+			'Cache-Control': 'no-store',
+			Connection: 'keep-alive',
+			'X-Accel-Buffering': 'no',
+			'Access-Control-Allow-Origin': '*'
+		});
+		const stream = { response, user: user.id, timer: null };
+		let set = this.streams.get(user.id);
+		if (!set) this.streams.set(user.id, set = new Set());
+		set.add(stream);
+		response.write('retry: 5000\n\n');
+		const since = Number(request.headers['last-event-id'] || url.searchParams.get('since')) || 0;
+		this.writeStream(stream, { seq: 0, type: 'hello', at: now(), me: this.profile(user, user), stats: this.stats() });
+		for (const event of this.eventsSince(user.id, since)) this.writeStream(stream, event);
+		stream.timer = setInterval(() => {
+			response.write(': keep-alive\n\n');
+			this.writeStream(stream, { seq: 0, type: 'stats', at: now(), stats: this.stats() });
+		}, this.options.keepAliveMs);
+		stream.timer.unref();
+		const close = () => {
+			clearInterval(stream.timer);
+			const current = this.streams.get(user.id);
+			if (current) {
+				current.delete(stream);
+				if (current.size === 0) this.streams.delete(user.id);
+			}
+		};
+		request.on('close', close);
+		response.on('error', close);
+		this.touch(user);
+		return true;
+	}
+
+	writeStream(stream, event) {
+		try {
+			const id = event.seq > 0 ? `id: ${event.seq}\n` : '';
+			stream.response.write(`${id}event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+		} catch (e) {}
+	}
+
+	endStream(stream) {
+		clearInterval(stream.timer);
+		try {
+			stream.response.end();
+		} catch (e) {}
+	}
+
+	setPresence(user, body, announce = true) {
+		const state = STATES.has(body.state) ? body.state : 'online';
+		const status = { state, detail: cleanLine(body.detail, 80), song: cleanLine(body.song, 60), room: cleanRoom(body.room), at: now() };
+		const old = user.status;
+		user.status = status;
+		user.lastSeen = now();
+		const changed = !old || old.state !== status.state || old.detail !== status.detail || old.song !== status.song || old.room !== status.room;
+		this.checkOnline(user);
+		if (announce && changed && this.visibleOnline(user)) this.notifyFriends(user, 'presence');
+		return status;
+	}
+
+	updateProfile(user, body) {
+		if (typeof body.bio === 'string') user.bio = cleanLine(body.bio, 160);
+		if (typeof body.appearOffline === 'boolean') user.settings.appearOffline = body.appearOffline;
+		if (typeof body.publicProfile === 'boolean') user.settings.publicProfile = body.publicProfile;
+		this.scheduleSave();
+		this.checkOnline(user);
+		return this.profile(user, user);
+	}
+
+	recordPlay(user, body) {
+		const song = cleanLine(body.song, 60);
+		if (!song) throw new HttpError(400, 'bad_play', 'The play needs a song');
+		const difficulty = cleanLine(body.difficulty, 24) || 'normal';
+		const score = Math.max(0, Math.min(1e10, Math.floor(Number(body.score) || 0)));
+		const accuracy = Math.max(0, Math.min(100, Number(body.accuracy) || 0));
+		const seconds = Math.max(0, Math.min(3600, Number(body.seconds) || 0));
+		const cleared = body.cleared !== false;
+		const fullCombo = body.fullCombo === true;
+		const stats = user.stats;
+		stats.plays++;
+		if (cleared) stats.clears++;
+		if (fullCombo) stats.fullCombos++;
+		stats.playSeconds += seconds;
+		stats.totalScore += score;
+		const board = boardName(song, difficulty);
+		const play = { song, difficulty, board, score, accuracy: Math.round(accuracy * 100) / 100, cleared, fullCombo, at: now() };
+		stats.recent.unshift(play);
+		if (stats.recent.length > this.options.recentPlays) stats.recent.length = this.options.recentPlays;
+		let best = false;
+		if (board && cleared) {
+			const old = stats.best[board];
+			if (!old || score > old.score) {
+				stats.best[board] = { song, difficulty, score, accuracy: play.accuracy, fullCombo, at: play.at };
+				best = true;
+			}
+		}
+		let rank = -1;
+		if (board && cleared && this.server && this.server.leaderboards) {
+			const name = displayName(user);
+			this.server.leaderboards.submit(board, name, score, { accuracy: play.accuracy, fullCombo, user: user.id });
+			rank = this.server.leaderboards.rank(board, name);
+		}
+		this.scheduleSave();
+		if (best && this.visibleOnline(user)) this.notifyFriends(user, 'friendBest', { play });
+		return { play, best, board, rank, stats: this.statsOf(user) };
+	}
+
+	statsOf(user) {
+		const stats = user.stats;
+		const best = Object.entries(stats.best).map(([board, entry]) => Object.assign({ board }, entry)).sort((a, b) => b.score - a.score).slice(0, 20);
+		return {
+			plays: stats.plays,
+			clears: stats.clears,
+			fullCombos: stats.fullCombos,
+			playSeconds: Math.round(stats.playSeconds),
+			totalScore: stats.totalScore,
+			songs: Object.keys(stats.best).length,
+			best,
+			recent: stats.recent.slice()
+		};
+	}
+
+	findUser(key) {
+		const value = String(key || '').trim();
+		if (!value) return null;
+		if (this.users.has(value)) return this.users.get(value);
+		const code = normalizeCode(value);
+		if (code && this.codes.has(code)) return this.users.get(this.codes.get(code));
+		const name = value.replace(/^@/, '').toLowerCase();
+		for (const user of this.users.values()) if ((user.username || '').toLowerCase() === name) return user;
+		return null;
+	}
+
+	relation(user, viewer) {
+		if (!viewer) return 'none';
+		if (viewer.id === user.id) return 'self';
+		if (viewer.friends.has(user.id)) return 'friend';
+		if (viewer.incoming.has(user.id)) return 'incoming';
+		if (viewer.outgoing.has(user.id)) return 'outgoing';
+		return 'none';
+	}
+
+	publicProfile(key, viewer) {
+		const user = this.findUser(key);
+		if (!user) throw new HttpError(404, 'not_found', 'Nobody with that name or code has logged in yet');
+		const relation = this.relation(user, viewer);
+		const profile = this.profile(user, viewer);
+		if (!user.settings.publicProfile && relation !== 'self' && relation !== 'friend')
+			return { profile: { id: user.id, username: profile.username, globalName: profile.globalName, avatar: profile.avatar, private: true }, relation };
+		return { profile, relation, stats: this.statsOf(user) };
 	}
 
 	ping(request, body) {
@@ -281,7 +618,13 @@ class Community {
 		}
 		if (auth) this.touch(auth.user);
 		const result = this.stats();
-		if (auth) result.friendsOnline = Array.from(auth.user.friends).filter((id) => this.isOnline(this.users.get(id))).length;
+		if (auth) {
+			const status = auth.user.status;
+			const stale = !status || status.state === 'site' || now() - status.at > this.options.activeMs;
+			if (body.site !== false && stale && !this.sockets.has(auth.user.id)) this.setPresence(auth.user, { state: 'site' }, !status || status.state !== 'site');
+			result.friendsOnline = Array.from(auth.user.friends).filter((id) => this.visibleOnline(this.users.get(id))).length;
+			result.seq = this.inbox(auth.user.id).seq;
+		}
 		return result;
 	}
 
@@ -308,23 +651,32 @@ class Community {
 		return { online, loggedIn: loggedIn.size, members: this.users.size, time: now() };
 	}
 
-	profile(user, mine = false) {
+	profile(user, viewer = null) {
+		const mine = viewer === true || (viewer && viewer.id === user.id);
+		const friend = viewer && viewer !== true && viewer.friends && viewer.friends.has(user.id);
+		const online = mine ? this.isOnline(user) : this.visibleOnline(user);
 		const result = {
 			id: user.id,
 			username: user.username || '',
 			globalName: user.globalName || '',
 			avatar: user.avatar || '',
-			online: this.isOnline(user),
-			lastSeen: user.lastSeen || 0
+			bio: user.bio || '',
+			joined: user.joined || 0,
+			online,
+			lastSeen: online || mine || friend ? user.lastSeen || 0 : 0
 		};
-		if (mine) result.code = user.code;
+		if ((mine || friend) && online && user.status) result.status = Object.assign({}, user.status);
+		if (mine) {
+			result.code = user.code;
+			result.settings = Object.assign({}, user.settings);
+		}
 		return result;
 	}
 
 	friendsOf(user) {
-		const list = (ids) => Array.from(ids, (id) => this.users.get(id)).filter(Boolean).map((other) => this.profile(other));
+		const list = (ids) => Array.from(ids, (id) => this.users.get(id)).filter(Boolean).map((other) => this.profile(other, user));
 		const friends = list(user.friends).sort((a, b) => Number(b.online) - Number(a.online) || (a.globalName || a.username).localeCompare(b.globalName || b.username));
-		return { me: this.profile(user, true), friends, incoming: list(user.incoming), outgoing: list(user.outgoing) };
+		return { me: this.profile(user, user), friends, incoming: list(user.incoming), outgoing: list(user.outgoing) };
 	}
 
 	findTarget(body) {
@@ -348,7 +700,8 @@ class Community {
 		user.outgoing.add(target.id);
 		target.incoming.add(user.id);
 		this.scheduleSave();
-		return Object.assign({ sent: this.profile(target) }, this.friendsOf(user));
+		this.notify(target.id, 'friendRequest', { from: this.profile(user, target) });
+		return Object.assign({ sent: this.profile(target, user) }, this.friendsOf(user));
 	}
 
 	change(user, action, id) {
@@ -362,6 +715,7 @@ class Community {
 				other.outgoing.delete(user.id);
 				user.friends.add(id);
 				other.friends.add(user.id);
+				this.notify(id, 'friendAccepted', { friend: this.profile(user, other) });
 				break;
 			case 'decline':
 				user.incoming.delete(id);
@@ -374,6 +728,7 @@ class Community {
 			case 'remove':
 				user.friends.delete(id);
 				other.friends.delete(user.id);
+				this.notify(id, 'friendRemoved', { id: user.id });
 				break;
 			default:
 				throw new HttpError(404, 'not_found', 'Unknown action');
@@ -383,4 +738,8 @@ class Community {
 	}
 }
 
-module.exports = { Community, friendCode, normalizeCode };
+function displayName(user) {
+	return (user.globalName || user.username || 'Player').slice(0, 24);
+}
+
+module.exports = { Community, friendCode, normalizeCode, boardName };

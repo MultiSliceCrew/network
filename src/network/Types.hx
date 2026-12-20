@@ -122,3 +122,27 @@ typedef VoteResult =
 	var tie:Bool;
 	var reason:String;
 }
+
+typedef MatchOptions =
+{
+	@:optional var rating:Float;
+	@:optional var minSize:Int;
+	@:optional var readyCheck:Bool;
+}
+
+typedef QueueStatus =
+{
+	var position:Int;
+	var size:Int;
+	var minSize:Int;
+	var waiting:Int;
+	var estimate:Float;
+}
+
+typedef MatchOffer =
+{
+	var id:String;
+	var players:Int;
+	var timeout:Float;
+	var ready:Int;
+}

@@ -24,13 +24,14 @@ class Http
 		request(url, "POST", body, onResult, onError);
 	}
 
-	public static function request(url:String, method:String, body:Dynamic, onResult:Dynamic->Void, ?onError:String->Void, ?timeoutSeconds:Float):Void
+	public static function request(url:String, method:String, body:Dynamic, onResult:Dynamic->Void, ?onError:String->Void, ?timeoutSeconds:Float,
+			?headers:Map<String, String>):Void
 	{
 		var wait:Float = timeoutSeconds != null && timeoutSeconds > 0 ? timeoutSeconds : timeout;
 		#if (!js && target.threaded)
-		sys.thread.Thread.create(function() perform(url, method, body, onResult, onError, wait));
+		sys.thread.Thread.create(function() perform(url, method, body, onResult, onError, wait, headers));
 		#else
-		perform(url, method, body, onResult, onError, wait);
+		perform(url, method, body, onResult, onError, wait, headers);
 		#end
 	}
 
@@ -60,7 +61,8 @@ class Http
 		#end
 	}
 
-	static function perform(url:String, method:String, body:Dynamic, onResult:Dynamic->Void, onError:String->Void, wait:Float):Void
+	static function perform(url:String, method:String, body:Dynamic, onResult:Dynamic->Void, onError:String->Void, wait:Float,
+			headers:Null<Map<String, String>>):Void
 	{
 		#if js
 		if (js.Syntax.typeof(js.Syntax.code("fetch")) == "function")
@@ -73,6 +75,9 @@ class Http
 				init.body = Json.stringify(body);
 				init.headers = {Accept: "application/json", "Content-Type": "application/json"};
 			}
+			if (headers != null)
+				for (key in headers.keys())
+					Reflect.setField(init.headers, key, headers.get(key));
 			var promise:js.lib.Promise<Dynamic> = js.Syntax.code("fetch({0}, {1})", url, init);
 			promise.then(function(response:Dynamic)
 			{
@@ -106,6 +111,9 @@ class Http
 		http.cnxTimeout = wait;
 		#end
 		http.setHeader("Accept", "application/json");
+		if (headers != null)
+			for (key in headers.keys())
+				http.setHeader(key, headers.get(key));
 		var failed:Bool = false;
 
 		http.onData = function(text:String)
@@ -144,6 +152,10 @@ class Http
 
 		try
 		{
+			#if sys
+			if (method == "POST" && body == null)
+				http.setPostData("{}");
+			#end
 			http.request(method == "POST" || body != null);
 		}
 		catch (e:Dynamic)
