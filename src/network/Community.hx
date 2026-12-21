@@ -60,6 +60,17 @@ typedef PlayResult =
 	var stats:CommunityStats;
 }
 
+typedef CloudSaveInfo =
+{
+	var exists:Bool;
+	var revision:Int;
+	var updatedAt:Float;
+	var size:Int;
+	var hash:String;
+	@:optional var device:String;
+	@:optional var data:String;
+}
+
 typedef CommunityCounts =
 {
 	var online:Int;
@@ -505,6 +516,68 @@ class Community
 		}
 		catch (e:Dynamic) {}
 		return error;
+	}
+
+	/**
+		Reads what the cloud save of the logged in account looks like, without downloading it.
+	**/
+	public function cloudSaveInfo(callback:Null<CloudSaveInfo>->Null<String>->Void):Void
+	{
+		call("GET", "save/info", null, true, function(data:Dynamic) callback(data, null), function(error:String) callback(null, error));
+	}
+
+	/**
+		Downloads the cloud save of the logged in account. `info.data` holds the save; `info` is null when there is none yet.
+	**/
+	public function downloadCloudSave(callback:Null<CloudSaveInfo>->Null<String>->Void):Void
+	{
+		call("GET", "save", null, true, function(data:Dynamic) callback(data, null), function(error:String)
+		{
+			if (error.indexOf("There is no cloud save") >= 0) callback(null, null);
+			else callback(null, error);
+		});
+	}
+
+	/**
+		Uploads `data` as the cloud save. `revision` is the revision this save was based on, so a save changed on another
+		device is not overwritten: then `conflict` holds the newer cloud save info. `force` overwrites anyway.
+	**/
+	public function uploadCloudSave(data:String, revision:Int, force:Bool = false, ?device:String,
+			callback:Null<CloudSaveInfo>->Null<String>->Null<CloudSaveInfo>->Void):Void
+	{
+		if (session.length == 0)
+		{
+			callback(null, "Log in with Discord first", null);
+			return;
+		}
+		var headers:Map<String, String> = new Map();
+		headers.set("Authorization", "Bearer " + session);
+		Http.request(baseUrl + "/community/save", "POST", {data: data, revision: revision, force: force, device: device ?? ""}, function(result:Dynamic)
+		{
+			callback(result, null, null);
+		}, function(error:String)
+		{
+			if (error.indexOf("#401") >= 0) expire();
+			var conflict:Null<CloudSaveInfo> = null;
+			var start:Int = error.indexOf("{");
+			if (error.indexOf("#409") >= 0 && start >= 0)
+			{
+				try
+				{
+					conflict = Json.parse(error.substr(start)).info;
+				}
+				catch (e:Dynamic) {}
+			}
+			callback(null, readError(error), conflict);
+		}, Math.max(timeout, 60), headers);
+	}
+
+	/**
+		Deletes the cloud save of the logged in account.
+	**/
+	public function deleteCloudSave(?callback:Null<String>->Void):Void
+	{
+		call("POST", "save/delete", {}, true, function(_) if (callback != null) callback(null), function(error:String) if (callback != null) callback(error));
 	}
 
 	inline function get_loggedIn():Bool

@@ -21,6 +21,8 @@ const DEFAULTS = {
 	keepAliveMs: 25000,
 	maxStreams: 2000,
 	recentPlays: 10,
+	saveDir: null,
+	maxSaveBytes: 4 * 1024 * 1024,
 	fetch: null
 };
 
@@ -92,6 +94,7 @@ class Community {
 		this.streams = new Map();
 		this.sockets = new Map();
 		this.shownOnline = new Set();
+		this.cloudSaves = new Map();
 		this.sweeper = setInterval(() => this.sweep(), this.options.sweepMs);
 		this.sweeper.unref();
 		this.load();
@@ -216,7 +219,7 @@ class Community {
 		this.handle(request, response, parts.slice(1)).catch((error) => {
 			const status = error instanceof HttpError ? error.status : 500;
 			if (status === 500) console.error('[network] community error', error);
-			this.send(response, status, { error: error instanceof HttpError ? error.code : 'server_error', message: status === 500 ? 'Something went wrong' : error.message });
+			this.send(response, status, Object.assign({ error: error instanceof HttpError ? error.code : 'server_error', message: status === 500 ? 'Something went wrong' : error.message }, error.info ? { info: error.info } : {}));
 		});
 		return true;
 	}
@@ -235,9 +238,14 @@ class Community {
 		response.end(text);
 	}
 
-	async body(request) {
+	async body(request, limit = 4096) {
 		if (!this.server) return {};
-		const text = await this.server.readBody(request, 4096);
+		let text;
+		try {
+			text = await this.server.readBody(request, limit);
+		} catch (e) {
+			throw new HttpError(413, 'too_large', 'The body is too large');
+		}
 		if (!text) return {};
 		try {
 			const data = JSON.parse(text);
@@ -324,6 +332,22 @@ class Community {
 				this.touch(user);
 				return this.send(response, 200, { me: this.profile(user, user), stats: this.statsOf(user) });
 			}
+			case 'GET save/info': {
+				const { user } = this.sessionOf(request);
+				return this.send(response, 200, this.saveInfo(user));
+			}
+			case 'GET save': {
+				const { user } = this.sessionOf(request);
+				return this.send(response, 200, this.readSave(user));
+			}
+			case 'POST save': {
+				const { user } = this.sessionOf(request);
+				return this.send(response, 200, this.writeSave(user, await this.body(request, this.options.maxSaveBytes + 4096)));
+			}
+			case 'POST save/delete': {
+				const { user } = this.sessionOf(request);
+				return this.send(response, 200, this.deleteSave(user));
+			}
 			case 'GET friends': {
 				const { user } = this.sessionOf(request);
 				this.touch(user);
@@ -344,6 +368,70 @@ class Community {
 			default:
 				throw new HttpError(404, 'not_found', 'Unknown community route');
 		}
+	}
+
+	saveDirectory() {
+		if (this.options.saveDir) return this.options.saveDir;
+		if (this.options.file) return this.options.file.replace(/\.json$/i, '') + '.saves';
+		return null;
+	}
+
+	saveFile(user) {
+		const dir = this.saveDirectory();
+		return dir ? path.join(dir, `${user.id.replace(/[^0-9A-Za-z_-]/g, '')}.save`) : null;
+	}
+
+	saveInfo(user) {
+		const info = user.cloudSave;
+		if (!info) return { exists: false, revision: 0, updatedAt: 0, size: 0, hash: '' };
+		return { exists: true, revision: info.revision, updatedAt: info.updatedAt, size: info.size, hash: info.hash, device: info.device || '' };
+	}
+
+	readSave(user) {
+		const info = this.saveInfo(user);
+		if (!info.exists) throw new HttpError(404, 'no_save', 'There is no cloud save yet');
+		let data = this.cloudSaves.get(user.id);
+		if (data === undefined) {
+			const file = this.saveFile(user);
+			if (!file || !fs.existsSync(file)) throw new HttpError(404, 'no_save', 'There is no cloud save yet');
+			data = fs.readFileSync(file, 'utf8');
+		}
+		return Object.assign(info, { data });
+	}
+
+	writeSave(user, body) {
+		if (typeof body.data !== 'string' || body.data.length === 0) throw new HttpError(400, 'bad_save', 'The save is missing');
+		const size = Buffer.byteLength(body.data);
+		if (size > this.options.maxSaveBytes) throw new HttpError(413, 'too_large', 'The save is too large');
+		const current = this.saveInfo(user);
+		const base = Number(body.revision);
+		if (body.force !== true && current.exists && base !== current.revision) {
+			throw Object.assign(new HttpError(409, 'conflict', 'The cloud save changed on another device'), { info: current });
+		}
+		const hash = crypto.createHash('sha256').update(body.data).digest('hex');
+		if (current.exists && hash === current.hash) return current;
+		const file = this.saveFile(user);
+		if (file) {
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			fs.writeFileSync(file + '.tmp', body.data);
+			fs.renameSync(file + '.tmp', file);
+			this.cloudSaves.delete(user.id);
+		} else {
+			this.cloudSaves.set(user.id, body.data);
+		}
+		user.cloudSave = { revision: current.revision + 1, updatedAt: now(), size, hash, device: cleanLine(body.device, 40) };
+		this.scheduleSave();
+		return this.saveInfo(user);
+	}
+
+	deleteSave(user) {
+		const file = this.saveFile(user);
+		if (file && fs.existsSync(file)) fs.unlinkSync(file);
+		this.cloudSaves.delete(user.id);
+		const revision = user.cloudSave ? user.cloudSave.revision : 0;
+		user.cloudSave = null;
+		this.scheduleSave();
+		return { exists: false, revision, updatedAt: 0, size: 0, hash: '' };
 	}
 
 	async verifyDiscord(token) {

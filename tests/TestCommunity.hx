@@ -113,6 +113,27 @@ class TestCommunity
 					stranger.profile(alice.me.code, function(profile, stats, relation, error)
 					{
 						check(profile.isPrivate == true && stats == null, "private profile");
+						stepCloudSave();
+					});
+				});
+			});
+		});
+	}
+
+	static function stepCloudSave():Void
+	{
+		alice.downloadCloudSave(function(info, error)
+		{
+			check(info == null && error == null, "no cloud save yet");
+			alice.uploadCloudSave("first", 0, false, "test", function(saved, error, conflict)
+			{
+				check(error == null && saved.revision == 1, "cloud save uploaded");
+				alice.uploadCloudSave("stale", 0, false, null, function(saved, error, conflict)
+				{
+					check(saved == null && conflict != null && conflict.revision == 1, "cloud save conflict");
+					alice.downloadCloudSave(function(info, error)
+					{
+						check(error == null && info.data == "first" && info.device == "test", "cloud save downloaded");
 						stepMatch();
 					});
 				});

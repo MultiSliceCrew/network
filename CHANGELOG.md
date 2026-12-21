@@ -1,6 +1,12 @@
 Changelog
 =========
 
+1.9.0 and Server 1.7.0
+----------------------
+
+- Cloud saves per Discord account: `GET /community/save/info`, `GET /community/save`, `POST /community/save` and `POST /community/save/delete`. Each save has a revision, so a save made on another device is not overwritten by accident (409 with the newer `info`) unless `force` is set. Saves go to a `.saves` folder next to the community data, or to `saveDir`, up to `maxSaveBytes` (4 MB).
+- `Community.cloudSaveInfo`, `downloadCloudSave`, `uploadCloudSave` and `deleteCloudSave`.
+
 1.8.0 and Server 1.6.0
 ----------------------
 
