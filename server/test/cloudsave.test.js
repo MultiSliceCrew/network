@@ -26,7 +26,11 @@ async function start(options = {}) {
 		const response = await fetch(`http://127.0.0.1:${port}/community/${route}`, { method, headers, body: body ? JSON.stringify(body) : undefined });
 		return { status: response.status, body: await response.json() };
 	};
-	return { server, call };
+	return { server, call, port };
+}
+
+function fetchRaw(port, route) {
+	return fetch(`http://127.0.0.1:${port}${route}`, { redirect: 'manual' });
 }
 
 test('keeps one cloud save per Discord account with revisions', async () => {
@@ -84,5 +88,37 @@ test('stores cloud saves on disk next to the community data', async () => {
 	} finally {
 		await server.close();
 		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('logs in through the browser and hands the session to the game', async () => {
+	const discord = (url, init) => {
+		if (String(url).endsWith('/oauth2/token')) {
+			const body = new URLSearchParams(init.body);
+			if (body.get('code') !== 'good-code' || body.get('client_secret') !== 'secret') return Promise.resolve({ ok: false, status: 400, json: async () => ({}) });
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({ access_token: 'tokenAlice' }) });
+		}
+		return fakeDiscord(url, init);
+	};
+	const { server, call, port } = await start({ fetch: discord, discordClientSecret: 'secret', publicUrl: 'https://example.test/' });
+	try {
+		const state = 'state-abcdefghijklmnop';
+		const base = (await call('GET', `auth/poll?state=${state}`)).status;
+		assert.strictEqual(base, 404);
+		const started = await fetchRaw(port, `/community/auth/start?state=${state}`);
+		assert.strictEqual(started.status, 302);
+		const location = new URL(started.headers.get('location'));
+		assert.strictEqual(location.searchParams.get('redirect_uri'), 'https://example.test/community/auth/callback');
+		assert.strictEqual((await call('GET', `auth/poll?state=${state}`)).body.done, false);
+		const page = await fetchRaw(port, `/community/auth/callback?state=${state}&code=good-code`);
+		assert.match(await page.text(), /logged in/);
+		const done = await call('GET', `auth/poll?state=${state}`);
+		assert.strictEqual(done.body.done, true);
+		assert.strictEqual(done.body.me.id, '100');
+		assert.strictEqual((await call('GET', 'save/info', null, done.body.session)).status, 200);
+		assert.strictEqual((await call('GET', `auth/poll?state=${state}`)).status, 404);
+		assert.strictEqual((await call('GET', 'auth/start?state=bad')).status, 400);
+	} finally {
+		await server.close();
 	}
 });

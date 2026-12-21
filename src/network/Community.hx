@@ -166,6 +166,41 @@ class Community
 	}
 
 	/**
+		Starts a Discord login in the browser, for platforms without the Discord app. Open the returned `url`,
+		then call `pollBrowserLogin(state)` every few seconds until it logs in. The server needs a Discord client secret.
+	**/
+	public function startBrowserLogin():{url:String, state:String}
+	{
+		var chars:String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+		var state:String = "";
+		for (i in 0...32)
+			state += chars.charAt(Std.random(chars.length));
+		return {url: baseUrl + "/community/auth/start?state=" + state, state: state};
+	}
+
+	/**
+		Checks a browser login. `done` is false while the player has not finished it in the browser.
+	**/
+	public function pollBrowserLogin(state:String, callback:Bool->Null<CommunityProfile>->Null<String>->Void):Void
+	{
+		call("GET", "auth/poll?state=" + StringTools.urlEncode(state), null, false, function(data:Dynamic)
+		{
+			if (data == null || data.done != true)
+			{
+				callback(false, null, null);
+				return;
+			}
+			session = data.session;
+			me = data.me;
+			seq = 0;
+			if (client != null) client.communitySession = session;
+			if (onLogin != null) onLogin(me);
+			callback(true, me, null);
+			refreshFriends();
+		}, function(error:String) callback(true, null, error));
+	}
+
+	/**
 		Uses a session saved from an earlier login and checks that it still works.
 	**/
 	public function resume(savedSession:String, ?callback:CommunityProfile->String->Void):Void

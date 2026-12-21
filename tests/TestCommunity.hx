@@ -134,6 +134,8 @@ class TestCommunity
 					alice.downloadCloudSave(function(info, error)
 					{
 						check(error == null && info.data == "first" && info.device == "test", "cloud save downloaded");
+						var login = alice.startBrowserLogin();
+						check(login.state.length == 32 && login.url.indexOf("/community/auth/start?state=") > 0, "browser login url");
 						stepMatch();
 					});
 				});

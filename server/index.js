@@ -49,7 +49,9 @@ if ((args.community || env.NETWORK_COMMUNITY || 'true') !== 'false') {
 	const dataFile = options.dataFile;
 	server.use(new Community({
 		file: args['community-data'] || env.NETWORK_COMMUNITY_DATA || (dataFile ? dataFile.replace(/\.json$/i, '') + '.community.json' : null),
-		discordClientId: args['discord-client-id'] || env.NETWORK_DISCORD_CLIENT_ID || ''
+		discordClientId: args['discord-client-id'] || env.NETWORK_DISCORD_CLIENT_ID || '',
+		discordClientSecret: env.NETWORK_DISCORD_CLIENT_SECRET || '',
+		publicUrl: args['public-url'] || env.NETWORK_PUBLIC_URL || env.RENDER_EXTERNAL_URL || ''
 	}));
 }
 

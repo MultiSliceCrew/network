@@ -22,6 +22,10 @@ const DEFAULTS = {
 	maxStreams: 2000,
 	recentPlays: 10,
 	saveDir: null,
+	discordClientSecret: '',
+	publicUrl: '',
+	authMs: 10 * 60 * 1000,
+	maxPendingAuth: 10000,
 	maxSaveBytes: 4 * 1024 * 1024,
 	fetch: null
 };
@@ -95,6 +99,7 @@ class Community {
 		this.sockets = new Map();
 		this.shownOnline = new Set();
 		this.cloudSaves = new Map();
+		this.pendingAuth = new Map();
 		this.sweeper = setInterval(() => this.sweep(), this.options.sweepMs);
 		this.sweeper.unref();
 		this.load();
@@ -291,6 +296,10 @@ class Community {
 			return this.send(response, 200, this.publicProfile(parts[1], viewer ? viewer.user : null));
 		}
 		if (request.method === 'GET' && parts[0] === 'events' && parts[1] === 'stream' && parts.length === 2) return this.openStream(request, response);
+		if (request.method === 'GET' && parts[0] === 'auth' && parts.length === 2) {
+			this.limit(request);
+			return this.browserAuth(request, response, parts[1]);
+		}
 		const route = `${request.method} ${parts.join('/')}`;
 		if (route !== 'GET stats') this.limit(request);
 
@@ -368,6 +377,100 @@ class Community {
 			default:
 				throw new HttpError(404, 'not_found', 'Unknown community route');
 		}
+	}
+
+	redirectUri() {
+		const base = String(this.options.publicUrl || '').replace(/\/+$/, '');
+		return `${base}/community/auth/callback`;
+	}
+
+	browserLoginReady() {
+		return Boolean(this.options.discordClientId && this.options.discordClientSecret && this.options.publicUrl);
+	}
+
+	cleanAuth() {
+		const time = now();
+		for (const [state, entry] of this.pendingAuth) if (entry.expires < time) this.pendingAuth.delete(state);
+	}
+
+	async browserAuth(request, response, step) {
+		const url = new URL(request.url, 'http://localhost');
+		const state = url.searchParams.get('state') || '';
+		if (!/^[A-Za-z0-9_-]{16,64}$/.test(state)) throw new HttpError(400, 'bad_state', 'Missing login state');
+		this.cleanAuth();
+		switch (step) {
+			case 'start': {
+				if (!this.browserLoginReady()) throw new HttpError(503, 'no_browser_login', 'This server cannot log in with the browser');
+				if (!this.pendingAuth.has(state)) {
+					if (this.pendingAuth.size >= this.options.maxPendingAuth) throw new HttpError(503, 'busy', 'Too many logins, try again later');
+					this.pendingAuth.set(state, { expires: now() + this.options.authMs, result: null, error: null });
+				}
+				const target = new URL('https://discord.com/oauth2/authorize');
+				target.searchParams.set('client_id', this.options.discordClientId);
+				target.searchParams.set('response_type', 'code');
+				target.searchParams.set('scope', 'identify');
+				target.searchParams.set('redirect_uri', this.redirectUri());
+				target.searchParams.set('state', state);
+				response.writeHead(302, { Location: target.toString(), 'Cache-Control': 'no-store' });
+				return response.end();
+			}
+			case 'callback': {
+				const entry = this.pendingAuth.get(state);
+				if (!entry) return this.page(response, 400, 'This login expired. Go back to the game and try again.');
+				const code = url.searchParams.get('code');
+				if (!code) {
+					entry.error = 'Discord login was cancelled';
+					return this.page(response, 200, 'The login was cancelled. You can go back to the game.');
+				}
+				try {
+					const token = await this.exchangeCode(code);
+					entry.result = await this.login({ token });
+					return this.page(response, 200, 'You are logged in. You can go back to the game.');
+				} catch (e) {
+					entry.error = e instanceof HttpError ? e.message : 'Discord login failed';
+					return this.page(response, 200, 'The login failed. Go back to the game and try again.');
+				}
+			}
+			case 'poll': {
+				const entry = this.pendingAuth.get(state);
+				if (!entry) throw new HttpError(404, 'no_login', 'This login expired');
+				if (entry.error) {
+					this.pendingAuth.delete(state);
+					throw new HttpError(401, 'login_failed', entry.error);
+				}
+				if (!entry.result) return this.send(response, 200, { done: false });
+				this.pendingAuth.delete(state);
+				return this.send(response, 200, Object.assign({ done: true }, entry.result));
+			}
+			default:
+				throw new HttpError(404, 'not_found', 'Unknown community route');
+		}
+	}
+
+	async exchangeCode(code) {
+		if (typeof this.fetch !== 'function') throw new HttpError(500, 'no_fetch', 'The server cannot reach Discord');
+		const form = new URLSearchParams({
+			client_id: this.options.discordClientId,
+			client_secret: this.options.discordClientSecret,
+			grant_type: 'authorization_code',
+			code: String(code).slice(0, 200),
+			redirect_uri: this.redirectUri()
+		});
+		const result = await this.fetch(`${this.options.discordApi}/oauth2/token`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+			body: form.toString()
+		});
+		if (!result.ok) throw new HttpError(401, 'bad_code', 'Discord did not accept the login');
+		const data = await result.json();
+		if (!data || typeof data.access_token !== 'string') throw new HttpError(502, 'discord_error', 'Discord sent no token');
+		return data.access_token;
+	}
+
+	page(response, status, message) {
+		const text = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>MultiSlice</title><body style="font-family:sans-serif;background:#1b1b2f;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><p style="font-size:1.3em;text-align:center;padding:1em">${message}</p>`;
+		response.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(text), 'Cache-Control': 'no-store' });
+		response.end(text);
 	}
 
 	saveDirectory() {

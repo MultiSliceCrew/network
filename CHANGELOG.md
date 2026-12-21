@@ -6,6 +6,7 @@ Changelog
 
 - Cloud saves per Discord account: `GET /community/save/info`, `GET /community/save`, `POST /community/save` and `POST /community/save/delete`. Each save has a revision, so a save made on another device is not overwritten by accident (409 with the newer `info`) unless `force` is set. Saves go to a `.saves` folder next to the community data, or to `saveDir`, up to `maxSaveBytes` (4 MB).
 - `Community.cloudSaveInfo`, `downloadCloudSave`, `uploadCloudSave` and `deleteCloudSave`.
+- Discord login through the browser, for phones and the web: `GET /community/auth/start`, `/community/auth/callback` and `/community/auth/poll`, with `Community.startBrowserLogin()` and `pollBrowserLogin()`. The server needs `NETWORK_DISCORD_CLIENT_SECRET` and its public address in `NETWORK_PUBLIC_URL` (Render sets `RENDER_EXTERNAL_URL`); add `<address>/community/auth/callback` as a redirect in the Discord app.
 
 1.8.0 and Server 1.6.0
 ----------------------
