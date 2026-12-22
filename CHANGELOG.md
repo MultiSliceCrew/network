@@ -1,6 +1,12 @@
 Changelog
 =========
 
+1.10.0
+------
+
+- `Community.serverInfo` and `GET /community/info`: which logins the server has and if it keeps the saves, to check before opening the browser.
+- Community errors are readable: a server without a feature, a server that is starting and a server that could not be reached each get their own message. `Community.statusOf` gives the HTTP status of an error.
+
 1.9.0 and Server 1.7.0
 ----------------------
 

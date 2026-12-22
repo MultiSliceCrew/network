@@ -41,6 +41,10 @@ class TestCommunity
 		check(Community.baseUrlOf("wss://example.com/") == "https://example.com", "base url from wss");
 		check(Community.isFriendCode("ms-abcd-2345") && Community.isFriendCode("ABCD2345") && !Community.isFriendCode("@bobby"), "friend codes");
 
+		check(Community.statusOf('Http Error #404: {"error":"not found"}') == 404 && Community.statusOf("Timeout") == 0, "status of an error");
+		new Community(url).serverInfo(function(info, status, error) check(info != null && status == 200 && error == null, "server info"));
+		new Community("ws://127.0.0.1:1/").serverInfo(function(info, status, error) check(info == null && status == 0 && error == "Could not reach the server", "server not reached"));
+
 		alice = new Community(url);
 		bobby = new Community(url);
 		alice.pollInterval = 0.2;

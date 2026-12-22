@@ -71,6 +71,15 @@ typedef CloudSaveInfo =
 	@:optional var data:String;
 }
 
+typedef CommunityInfo =
+{
+	var discordLogin:Bool;
+	var browserLogin:Bool;
+	var persistent:Bool;
+	@:optional var maxSaveBytes:Int;
+	@:optional var build:String;
+}
+
 typedef CommunityCounts =
 {
 	var online:Int;
@@ -543,14 +552,38 @@ class Community
 	static function readError(error:String):String
 	{
 		var start:Int = error.indexOf("{");
-		if (start < 0) return error;
-		try
+		if (start >= 0)
 		{
-			var data:Dynamic = Json.parse(error.substr(start));
-			if (data != null && data.message != null) return Std.string(data.message);
+			try
+			{
+				var data:Dynamic = Json.parse(error.substr(start));
+				if (data != null && data.message != null) return Std.string(data.message);
+			}
+			catch (e:Dynamic) {}
 		}
-		catch (e:Dynamic) {}
-		return error;
+		return switch (statusOf(error))
+		{
+			case 0: error.indexOf("Invalid JSON") == 0 ? "The server sent an answer that could not be read" : "Could not reach the server";
+			case 404: "This server is outdated and does not have this feature yet";
+			case 429: "Too many requests, wait a moment";
+			case 502 | 503 | 504: "The server is starting, try again in a minute";
+			case status: 'The server answered with error $status';
+		};
+	}
+
+	public static function statusOf(error:Null<String>):Int
+	{
+		var pattern:EReg = ~/#([0-9]{3})/;
+		return error != null && pattern.match(error) ? Std.parseInt(pattern.matched(1)) ?? 0 : 0;
+	}
+
+	public function serverInfo(callback:Null<CommunityInfo>->Int->Null<String>->Void):Void
+	{
+		Http.request(baseUrl + "/community/info", "GET", null, function(data:Dynamic)
+		{
+			if (data == null || data.browserLogin == null) callback(null, 404, readError("#404"));
+			else callback(data, 200, null);
+		}, function(error:String) callback(null, statusOf(error), readError(error)), timeout);
 	}
 
 	/**

@@ -322,6 +322,8 @@ class Community {
 				const { user } = this.sessionOf(request);
 				return this.send(response, 200, this.recordPlay(user, await this.body(request)));
 			}
+			case 'GET info':
+				return this.send(response, 200, { discordLogin: true, browserLogin: this.browserLoginReady(), persistent: true, maxSaveBytes: this.options.maxSaveBytes });
 			case 'GET stats':
 				return this.send(response, 200, this.stats());
 			case 'POST ping':
