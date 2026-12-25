@@ -1,6 +1,17 @@
 Changelog
 =========
 
+1.11.0
+------
+
+- `HttpClient`: requests with a queue, priorities, limits per server, new tries for busy servers (with `Retry-After`), redirects, compressed answers, progress and `cancel()`. `HttpClient.shared` runs with `Http.update()`.
+- `HttpCache`: keeps answers in memory and on disk, follows `Cache-Control`, `ETag` and `Last-Modified`, and gives an old answer when the server can't be reached.
+- `Download`: files to disk that continue from where they stopped, even in another run, with mirrors, MD5, SHA-1 or SHA-256 checks, speed, time left, pause and a speed limit.
+- `Transfer`: sends small files, like a chart, to a player in the same room. The other player accepts or refuses. Works on any server.
+- `Url`, `Backoff` and `Checksum` (MD5, SHA-1 and SHA-256 of data that arrives in parts).
+- `Http` uses its own HTTP/1.1 connections, kept open for the next request to the same server. A server that closed the connection before answering no longer leaves a thread spinning forever.
+- `Client.signal`: from 0 to 4, for a signal icon.
+
 1.10.0
 ------
 

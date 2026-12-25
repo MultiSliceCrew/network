@@ -249,6 +249,47 @@ community.profile("alice", (profile, stats, relation, error) -> {});
 
 Log in with `login(discordToken)` and keep `session` to `resume` later. `friends`, `incoming`, `outgoing` and `onlineFriends()` are kept up to date from the notices; `addFriend` takes a Discord username or a friend code. With `attachClient`, notices arrive at once over the game connection (attach before `connect`); otherwise they are polled every `pollInterval` seconds. Presence is sent again every `presenceInterval` seconds. Call `update()` every frame.
 
+## Requests, downloads and files
+
+`HttpClient` asks servers for data. Callbacks run inside `update()`.
+
+```haxe
+var api = new HttpClient("https://api.example.com", new HttpCache("cache/api"));
+api.headers.set("User-Agent", "MyGame/1.0");
+
+api.getJson("/songs", data -> list.show(data), task -> showError(task.error), {query: {page: 2}});
+api.get("/cover.png", {priority: 5, maxAge: 3600}, task -> if (task.ok) setCover(task.bytes));
+api.post("/scores", {song: "bopeebo", score: 1000}, null, task -> trace(task.status));
+
+function update() api.update();
+```
+
+Connections stay open for a few seconds and are used again, so many small requests to the same server skip the TLS handshake. GET requests are tried again after connection problems and busy answers. `task.cancel()` and `api.cancel(filter)` stop them without calling the callback, and `task.stale` tells that the server was unreachable and the answer is an old one.
+
+`Download` saves a file to disk (native targets). It continues where it stopped, tries the next address when one fails and only gives the file its name after checking it:
+
+```haxe
+var download = new Download(["https://a.com/mod.zip", "https://b.com/mod.zip"], "mods/mod.zip", {checksum: "9e107d9d372bb6826bd81d3542a419d6"});
+download.onProgress = d -> bar.value = d.progress;
+download.onDone = d -> install(d.path);
+download.onError = d -> showError(d.error);
+download.start();
+
+function update() download.update();
+```
+
+`Transfer` sends a small file to a player in your room, who has to accept it:
+
+```haxe
+var files = new Transfer(client);
+files.onOffer = offer -> files.accept(offer.id, (bytes, error) -> if (bytes != null) load(offer.name, bytes));
+files.send(playerId, "my-chart.json", bytes, null, error -> trace(error == null ? "sent" : error), p -> bar.value = p);
+
+function update() files.update();
+```
+
+`offer.name` never has folders, and the content is checked when it arrives. What comes from another player is still theirs: check it before using it as a script or a mod.
+
 ## Protocol
 
 Every message is a JSON object with a `t` field. Requests may carry `r`, which the server copies into its reply or error. Binary frames sent inside a room are relayed to the other players with the sender id prepended as a big endian 32 bit integer.

@@ -32,3 +32,17 @@ for TARGET in interp js; do
   kill $COMMUNITY 2>/dev/null || true
   wait $COMMUNITY 2>/dev/null || true
 done
+export HTTP_PORT="$((NETWORK_PORT + 30))"
+for TARGET in interp js; do
+  node tests/http-server.js "$HTTP_PORT" &
+  HTTP=$!
+  sleep 1
+  if [ "$TARGET" = interp ]; then
+    haxe -cp src -cp tests -main TestHttp --interp
+  else
+    haxe -cp src -cp tests -main TestHttp -js bin/TestHttp.js
+    node bin/TestHttp.js
+  fi
+  kill $HTTP 2>/dev/null || true
+  wait $HTTP 2>/dev/null || true
+done

@@ -4,8 +4,8 @@
 	"license": "MIT",
 	"tags": ["network", "online", "multiplayer", "websocket", "server", "leaderboard", "cross"],
 	"description": "Online multiplayer for Haxe: a WebSocket client with rooms, relay, state sync, chat and leaderboards, plus a dependency free Node.js server.",
-	"version": "1.10.0",
-	"releasenote": "Server info and readable errors in the community client",
+	"version": "1.11.0",
+	"releasenote": "HTTP client with cache and reused connections, resumable downloads and file sharing between players",
 	"classPath": "src",
 	"contributors": ["Brenninho"],
 	"dependencies": {}

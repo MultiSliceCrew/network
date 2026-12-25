@@ -6,7 +6,7 @@ import network.Types;
 
 class Client implements Messenger
 {
-	public static inline var VERSION:String = "1.2.0";
+	public static inline var VERSION:String = "1.11.0";
 
 	public var socket(default, null):WebSocket;
 	public var url(default, null):String;
@@ -45,6 +45,10 @@ class Client implements Messenger
 	public var latency(default, null):Float = 0;
 	public var jitter(default, null):Float = 0;
 	public var serverTimeOffset(default, null):Float = 0;
+	/**
+		From 0 (offline) to 4 (great), from the ping and how much it changes. For a signal icon.
+	**/
+	public var signal(get, never):Int;
 	public var pingInterval:Float = 2;
 	public var requestTimeout:Float = 10;
 	public var timeout:Float = 20;
@@ -157,6 +161,14 @@ class Client implements Messenger
 		wantConnected = false;
 		reconnectAt = -1;
 		dropOutbox();
+	}
+
+	function get_signal():Int
+	{
+		if (!connected) return 0;
+		if (haxe.Timer.stamp() - lastHeard > Math.max(5, pingInterval * 3)) return 1;
+		var cost:Float = latency + jitter * 2;
+		return cost < 80 ? 4 : (cost < 160 ? 3 : (cost < 320 ? 2 : 1));
 	}
 
 	public var queuedMessages(get, never):Int;
